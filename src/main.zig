@@ -1,0 +1,225 @@
+const std = @import("std");
+const build_options = @import("build_options");
+const gguf = @import("gguf.zig");
+const safetensors = @import("safetensors.zig");
+const tokenizer = @import("tokenizer.zig");
+const sampler = @import("sampler.zig");
+const model = if (!build_options.cpu_only) @import("model.zig") else struct {};
+const server = if (!build_options.cpu_only) @import("server.zig") else struct {};
+
+pub fn main() !void {
+    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
+    defer _ = gpa.deinit();
+    const allocator = gpa.allocator();
+
+    const args = try std.process.argsAlloc(allocator);
+    defer std.process.argsFree(allocator, args);
+
+    if (build_options.cpu_only) {
+        std.debug.print("orlm built with -Dcpu_only=true\n", .{});
+        return;
+    }
+
+    var mode: []const u8 = "serve";
+    var model_path: []const u8 = "/opt/models/Qwen3.8-27B-FP8";
+    var host: []const u8 = "0.0.0.0";
+    var port: u16 = 9001;
+    var gpu_id: i32 = 0;
+    var host_ram_gb: usize = 28;
+    var max_contexts: usize = 10;
+    var spill_dir_arg: ?[]const u8 = null;
+    var enable_mtp: bool = true;
+    var fp8_lm_head: bool = true;
+    var prompt_arg: []const u8 = "The capital of France is";
+    var n_predict: usize = 32;
+    var ctx_len: usize = 32768;
+
+    var i: usize = 1;
+    while (i < args.len) : (i += 1) {
+        const a = args[i];
+        if (std.mem.eql(u8, a, "verify") or std.mem.eql(u8, a, "bench") or std.mem.eql(u8, a, "serve")) {
+            mode = a;
+        } else if (std.mem.eql(u8, a, "-m") or std.mem.eql(u8, a, "--model")) {
+            i += 1;
+            if (i < args.len) model_path = args[i];
+        } else if (std.mem.eql(u8, a, "--host")) {
+            i += 1;
+            if (i < args.len) host = args[i];
+        } else if (std.mem.eql(u8, a, "--port")) {
+            i += 1;
+            if (i < args.len) port = try std.fmt.parseInt(u16, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--gpu")) {
+            i += 1;
+            if (i < args.len) gpu_id = try std.fmt.parseInt(i32, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--host-ram-gb")) {
+            i += 1;
+            if (i < args.len) host_ram_gb = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--max-contexts")) {
+            i += 1;
+            if (i < args.len) max_contexts = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--spill-dir")) {
+            i += 1;
+            if (i < args.len) spill_dir_arg = args[i];
+        } else if (std.mem.eql(u8, a, "--no-mtp")) {
+            enable_mtp = false;
+        } else if (std.mem.eql(u8, a, "--bf16-lm-head")) {
+            fp8_lm_head = false;
+        } else if (std.mem.eql(u8, a, "-p") or std.mem.eql(u8, a, "--prompt")) {
+            i += 1;
+            if (i < args.len) prompt_arg = args[i];
+        } else if (std.mem.eql(u8, a, "-n")) {
+            i += 1;
+            if (i < args.len) n_predict = try std.fmt.parseInt(usize, args[i], 10);
+        } else if (std.mem.eql(u8, a, "--ctx")) {
+            i += 1;
+            if (i < args.len) ctx_len = try std.fmt.parseInt(usize, args[i], 10);
+        }
+    }
+
+    const t0 = std.time.milliTimestamp();
+    const is_gguf = std.mem.endsWith(u8, model_path, ".gguf");
+
+    var gf_opt: ?gguf.GgufFile = null;
+    var st_opt: ?safetensors.SafetensorsDir = null;
+    var tok: tokenizer.Tokenizer = undefined;
+    var eng: *model.Engine = undefined;
+
+    var default_spill_buf: [128]u8 = undefined;
+    const spill_dir = spill_dir_arg orelse try std.fmt.bufPrint(&default_spill_buf, "/opt/orlm/spill/gpu{d}", .{gpu_id});
+
+    if (is_gguf) {
+        gf_opt = try gguf.GgufFile.open(allocator, model_path);
+        tok = try tokenizer.Tokenizer.init(allocator, &gf_opt.?);
+        eng = try model.Engine.initFromGguf(allocator, &gf_opt.?, .{
+            .device_id = gpu_id,
+            .host_ram_gb = host_ram_gb,
+            .max_contexts = max_contexts,
+            .spill_dir = spill_dir,
+            .enable_mtp = enable_mtp,
+        });
+    } else {
+        st_opt = try safetensors.SafetensorsDir.open(allocator, model_path);
+        tok = try tokenizer.Tokenizer.initFromHfDir(allocator, model_path);
+        eng = try model.Engine.initFromSafetensors(allocator, &st_opt.?, .{
+            .device_id = gpu_id,
+            .host_ram_gb = host_ram_gb,
+            .max_contexts = max_contexts,
+            .spill_dir = spill_dir,
+            .enable_mtp = enable_mtp,
+            .fp8_lm_head = fp8_lm_head,
+        });
+    }
+    defer {
+        eng.deinit();
+        tok.deinit();
+        if (gf_opt) |*g| g.close();
+        if (st_opt) |*s| s.close();
+    }
+
+    const t_load = std.time.milliTimestamp() - t0;
+    std.debug.print("[ORLM] Loaded {s} in {d} ms\n", .{ model_path, t_load });
+
+    const stops = [_]i32{ tok.eos_id, tok.im_end_id };
+
+    if (std.mem.eql(u8, mode, "serve")) {
+        var srv = server.Server.init(allocator, eng, &tok, eng.cfg.name, host, port);
+        try srv.run();
+        return;
+    }
+
+    if (std.mem.eql(u8, mode, "verify")) {
+        const ids = try tok.encode(allocator, prompt_arg, true);
+        defer allocator.free(ids);
+
+        var out_ids = std.ArrayList(i32).init(allocator);
+        defer out_ids.deinit();
+
+        const st = try eng.generate(ids, null, .{ .temperature = 0.0, .max_tokens = n_predict }, &stops, null, null, &out_ids);
+        const text = try tok.decode(allocator, out_ids.items);
+        defer allocator.free(text);
+
+        const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / st.prefill_ms else 0.0;
+        const dec_tps = if (st.decode_ms > 0) @as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / st.decode_ms else 0.0;
+        std.debug.print("\n=== VERIFY RESULT ===\n", .{});
+        std.debug.print("Prompt ({d} tok): {s}\n", .{ ids.len, prompt_arg });
+        std.debug.print("Output ({d} tok): {s}\n", .{ out_ids.items.len, text });
+        std.debug.print("Prefill: {d:.1} ms ({d:.1} tok/s) | Decode: {d:.1} ms ({d:.2} tok/s) | MTP: {d}/{d}\n", .{
+            st.prefill_ms, pre_tps, st.decode_ms, dec_tps, st.draft_accepted, st.draft_total,
+        });
+    } else if (std.mem.eql(u8, mode, "bench")) {
+        // 1. Short bench
+        {
+            const p = "Write a detailed essay about the history of computing.";
+            const ids = try tok.encode(allocator, p, true);
+            defer allocator.free(ids);
+            var out = std.ArrayList(i32).init(allocator);
+            defer out.deinit();
+            const st = try eng.generate(ids, null, .{ .temperature = 0.0, .max_tokens = 256 }, &stops, null, null, &out);
+            const txt = try tok.decode(allocator, out.items);
+            defer allocator.free(txt);
+            const pre_tps = @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / @max(st.prefill_ms, 0.001);
+            const dec_tps = @as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / @max(st.decode_ms, 0.001);
+            std.debug.print("[BENCH short] prompt={d} prefill={d:.1} tok/s ({d:.1}ms) | gen={d} decode={d:.2} tok/s ({d:.1}ms) | draft={d}/{d}\n", .{
+                st.prefill_tokens, pre_tps, st.prefill_ms, st.generated_tokens, dec_tps, st.decode_ms, st.draft_accepted, st.draft_total,
+            });
+            std.debug.print("  prefix: {s}\n", .{txt[0..@min(txt.len, 160)]});
+        }
+        // 2. 4K and 32K bench
+        const base_ids = try tok.encode(allocator, "The quick brown fox jumps over the lazy dog. ", true);
+        defer allocator.free(base_ids);
+        const test_lens = [_]usize{ 4096, ctx_len };
+        for (test_lens) |target_len| {
+            var long_ids = try allocator.alloc(i32, target_len);
+            defer allocator.free(long_ids);
+            for (0..target_len) |k| long_ids[k] = base_ids[k % base_ids.len];
+
+            var out = std.ArrayList(i32).init(allocator);
+            defer out.deinit();
+            const st = try eng.generate(long_ids, null, .{ .temperature = 0.0, .max_tokens = 128 }, &stops, null, null, &out);
+            const pre_tps = @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / @max(st.prefill_ms, 0.001);
+            const dec_tps = @as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / @max(st.decode_ms, 0.001);
+            std.debug.print("[BENCH ctx={d}] prompt={d} prefill={d:.1} tok/s ({d:.1}ms) | gen={d} decode={d:.2} tok/s ({d:.1}ms) | draft={d}/{d}\n", .{
+                target_len, st.prefill_tokens, pre_tps, st.prefill_ms, st.generated_tokens, dec_tps, st.decode_ms, st.draft_accepted, st.draft_total,
+            });
+        }
+        // 3. OpenCoder cache_salt GPU -> Host RAM Eviction & Restore benchmark!
+        {
+            const n_salt_tok: usize = 8192;
+            var ids_a = try allocator.alloc(i32, n_salt_tok);
+            defer allocator.free(ids_a);
+            for (0..n_salt_tok) |k| ids_a[k] = base_ids[k % base_ids.len];
+
+            var out1 = std.ArrayList(i32).init(allocator);
+            defer out1.deinit();
+            const st_a1 = try eng.generate(ids_a, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out1);
+            std.debug.print("[SALT A turn1 cold] cached={d} prefill={d} ({d:.1}ms) evict_restore={d:.1}ms\n", .{
+                st_a1.cached_tokens, st_a1.prefill_tokens, st_a1.prefill_ms, st_a1.evict_restore_ms,
+            });
+
+            const ids_b = try tok.encode(allocator, "Hello from agent B, please write a short haiku.", true);
+            defer allocator.free(ids_b);
+            var out_b = std.ArrayList(i32).init(allocator);
+            defer out_b.deinit();
+            const st_b = try eng.generate(ids_b, "explore:session-B", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_b);
+            std.debug.print("[SALT B arrives -> evicts A to Host RAM] evicted_other={} evict_ms={d:.1}ms host_used={d:.1}MB\n", .{
+                st_b.salt_evicted_other, st_b.evict_restore_ms,
+                @as(f64, @floatFromInt(eng.salt_mgr.host_arena.used_bytes)) / (1024.0 * 1024.0),
+            });
+
+            const turn2_extra = try tok.encode(allocator, "\nNow summarize the text above in one sentence.", true);
+            defer allocator.free(turn2_extra);
+            var ids_a2 = std.ArrayList(i32).init(allocator);
+            defer ids_a2.deinit();
+            try ids_a2.appendSlice(ids_a);
+            try ids_a2.appendSlice(out1.items);
+            try ids_a2.appendSlice(turn2_extra);
+
+            var out_a2 = std.ArrayList(i32).init(allocator);
+            defer out_a2.deinit();
+            const st_a2 = try eng.generate(ids_a2.items, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_a2);
+            std.debug.print("[SALT A turn2 warm restore] restored={} cached={d} prefill_new={d} ({d:.1}ms) evict_restore={d:.1}ms\n", .{
+                st_a2.salt_restored_from_host, st_a2.cached_tokens, st_a2.prefill_tokens, st_a2.prefill_ms, st_a2.evict_restore_ms,
+            });
+        }
+    }
+}

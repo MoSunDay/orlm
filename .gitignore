@@ -1,0 +1,19 @@
+# Third-party reference clones (vllm, sglang, llama.cpp, opencoder)
+refs/
+
+# Zig build outputs & cache
+.zig-cache/
+zig-out/
+
+# CUDA build artifacts
+cuda/build/
+*.o
+*.a
+
+# Runtime disk spill files
+spill/
+*.orlmctx
+
+# Python bytecode
+__pycache__/
+*.pyc
