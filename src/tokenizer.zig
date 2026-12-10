@@ -104,12 +104,15 @@ pub const Tokenizer = struct {
         return self;
     }
 
-    /// Load directly from HuggingFace / ModelScope directory (`tokenizer.json`)!
+    /// Load directly from HuggingFace / ModelScope directory (`tokenizer.json` or `tokenizer-compat/tokenizer.json`)!
     pub fn initFromHfDir(allocator: std.mem.Allocator, dir_path: []const u8) !Tokenizer {
-        const tj_path = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
-        defer allocator.free(tj_path);
+        const tj_primary = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer.json" });
+        defer allocator.free(tj_primary);
+        const tj_compat = try std.fs.path.join(allocator, &.{ dir_path, "tokenizer-compat", "tokenizer.json" });
+        defer allocator.free(tj_compat);
 
-        const raw = try std.fs.cwd().readFileAlloc(allocator, tj_path, 64 * 1024 * 1024);
+        const raw = std.fs.cwd().readFileAlloc(allocator, tj_primary, 64 * 1024 * 1024) catch
+            try std.fs.cwd().readFileAlloc(allocator, tj_compat, 64 * 1024 * 1024);
         defer allocator.free(raw);
 
         const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw, .{});

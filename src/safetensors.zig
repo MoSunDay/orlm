@@ -7,6 +7,8 @@ pub const StDtype = enum {
     f16,
     bf16,
     f8_e4m3,
+    i64,
+    i32,
     unknown,
 };
 
@@ -112,6 +114,7 @@ pub const SafetensorsDir = struct {
 
         const root = parsed.value.object;
         const tc = if (root.get("text_config")) |v| v.object else root;
+        const aa = self.arena.allocator();
 
         const getU32 = struct {
             fn f(obj: std.json.ObjectMap, k: []const u8, def: u32) u32 {
@@ -138,16 +141,34 @@ pub const SafetensorsDir = struct {
             }
         }.f;
 
-        self.config.arch = "qwen35";
-        self.config.name = "Qwen3.8-27B-FP8";
-        self.config.block_count = getU32(tc, "num_hidden_layers", 64);
+        const getStr = struct {
+            fn f(obj: std.json.ObjectMap, k: []const u8) ?[]const u8 {
+                if (obj.get(k)) |v| {
+                    return switch (v) {
+                        .string => |s| s,
+                        else => null,
+                    };
+                }
+                return null;
+            }
+        }.f;
+
+        const root_mt = getStr(root, "model_type") orelse "";
+        const text_mt = getStr(tc, "model_type") orelse "";
+        const is_qwen4 = std.mem.startsWith(u8, root_mt, "qwen4") or std.mem.startsWith(u8, text_mt, "qwen4") or (tc.get("hc_count") != null);
+
+        self.config.is_qwen4 = is_qwen4;
+        self.config.arch = if (is_qwen4) "qwen4_moe" else "qwen35";
+        const base_name = std.fs.path.basename(std.mem.trimRight(u8, self.dir_path, "/"));
+        self.config.name = if (base_name.len > 0) try aa.dupe(u8, base_name) else (if (is_qwen4) "Qwen4-35B-A3B-FP8" else "Qwen3.8-27B-FP8");
+        self.config.block_count = getU32(tc, "num_hidden_layers", if (is_qwen4) 40 else 64);
         self.config.nextn_predict_layers = getU32(tc, "mtp_num_hidden_layers", 1);
         self.config.total_block_count = self.config.block_count + self.config.nextn_predict_layers;
         self.config.context_length = getU32(tc, "max_position_embeddings", 262144);
-        self.config.embedding_length = getU32(tc, "hidden_size", 5120);
-        self.config.feed_forward_length = getU32(tc, "intermediate_size", 17408);
-        self.config.head_count = getU32(tc, "num_attention_heads", 24);
-        self.config.head_count_kv = getU32(tc, "num_key_value_heads", 4);
+        self.config.embedding_length = getU32(tc, "hidden_size", if (is_qwen4) 2048 else 5120);
+        self.config.feed_forward_length = getU32(tc, "intermediate_size", if (is_qwen4) 512 else 17408);
+        self.config.head_count = getU32(tc, "num_attention_heads", if (is_qwen4) 16 else 24);
+        self.config.head_count_kv = getU32(tc, "num_key_value_heads", if (is_qwen4) 2 else 4);
         self.config.key_length = getU32(tc, "head_dim", 256);
         self.config.value_length = self.config.key_length;
         self.config.rms_eps = getF32(tc, "rms_norm_eps", 1e-6);
@@ -155,12 +176,60 @@ pub const SafetensorsDir = struct {
         self.config.ssm_conv_kernel = getU32(tc, "linear_conv_kernel_dim", 4);
         self.config.ssm_state_size = getU32(tc, "linear_key_head_dim", 128);
         self.config.ssm_group_count = getU32(tc, "linear_num_key_heads", 16);
-        self.config.ssm_time_step_rank = getU32(tc, "linear_num_value_heads", 48);
+        self.config.ssm_time_step_rank = getU32(tc, "linear_num_value_heads", if (is_qwen4) 32 else 48);
         self.config.ssm_inner_size = self.config.ssm_time_step_rank * self.config.ssm_state_size;
         self.config.vocab_size = getU32(tc, "vocab_size", 248320);
         self.config.bos_token_id = @intCast(getU32(tc, "bos_token_id", 248044));
-        // Qwen3.8 chat EOS is <|im_end|> = 248046 (config eos_token_id is <|endoftext|> = 248044)
+        self.config.ngram_eos_token_id = @intCast(getU32(tc, "eos_token_id", 248044));
+        // Qwen3.8 / Qwen4 chat EOS is <|im_end|> = 248046 (config eos_token_id is <|endoftext|> = 248044)
         self.config.eos_token_id = 248046;
+
+        // Parse layer_types array if present
+        if (tc.get("layer_types")) |lt_val| {
+            if (lt_val == .array) {
+                self.config.has_layer_types = true;
+                var mask: u64 = 0;
+                for (lt_val.array.items, 0..) |item, idx| {
+                    if (idx < 64 and item == .string and std.mem.eql(u8, item.string, "linear_attention")) {
+                        mask |= (@as(u64, 1) << @intCast(idx));
+                    }
+                }
+                self.config.layer_types_mask = mask;
+            }
+        }
+
+        // Qwen4-specific parameters
+        if (is_qwen4) {
+            self.config.hc_count = getU32(tc, "hc_count", 4);
+            self.config.hc_lowrank = getU32(tc, "hc_lowrank", 256);
+            self.config.num_experts = getU32(tc, "num_experts", 256);
+            self.config.num_experts_per_tok = getU32(tc, "num_experts_per_tok", 8);
+            self.config.moe_intermediate_size = getU32(tc, "moe_intermediate_size", 512);
+            self.config.shared_expert_intermediate_size = getU32(tc, "shared_expert_intermediate_size", 512);
+            if (self.config.feed_forward_length == 0) {
+                self.config.feed_forward_length = self.config.moe_intermediate_size;
+            }
+            if (getStr(tc, "output_gate_type")) |ogt| {
+                self.config.gdn_gate_sigmoid = std.mem.eql(u8, ogt, "sigmoid");
+            }
+            if (tc.get("ple_layer_ids")) |pl_val| {
+                if (pl_val == .array and pl_val.array.items.len > 0) {
+                    const one_based: i32 = @intCast(pl_val.array.items[0].integer);
+                    self.config.ple_layer_id = one_based - 1; // 1-based in config -> 0-based layer index!
+                }
+            }
+            self.config.ple_embed_dim = getU32(tc, "ple_embed_dim", self.config.embedding_length);
+            self.config.ple_conv_kernel_size = getU32(tc, "ple_conv_kernel_size", 4);
+            self.config.ngram_size = getU32(tc, "ngram_size", 3);
+            self.config.heads_per_ngram = getU32(tc, "heads_per_ngram", 8);
+            self.config.split_ngram_parts = getU32(tc, "split_ngram_parts", 128);
+            self.config.make_ngram_vocab_size_divisible_by = getU32(tc, "make_ngram_vocab_size_divisible_by", 512);
+            self.config.indexer_n_heads = getU32(tc, "indexer_n_heads", 0);
+            self.config.indexer_kv_heads = getU32(tc, "indexer_kv_heads", 1);
+            self.config.indexer_head_dim = getU32(tc, "indexer_head_dim", 128);
+            self.config.indexer_budget = getU32(tc, "indexer_budget", 0);
+            self.config.indexer_compress_ratio = getU32(tc, "indexer_compress_ratio", 4);
+        }
 
         if (tc.get("rope_parameters")) |rp| {
             if (rp == .object) {
@@ -218,6 +287,10 @@ pub const SafetensorsDir = struct {
                 .f16
             else if (std.mem.eql(u8, dtype_str, "F32"))
                 .f32
+            else if (std.mem.eql(u8, dtype_str, "I64"))
+                .i64
+            else if (std.mem.eql(u8, dtype_str, "I32"))
+                .i32
             else
                 .unknown;
 
@@ -252,6 +325,37 @@ pub const SafetensorsDir = struct {
 
     pub fn bf16ToF32(b: u16) f32 {
         return @bitCast(@as(u32, b) << 16);
+    }
+
+    pub fn fp8E4M3ToF32(b: u8) f32 {
+        if ((b & 0x7F) == 0x7F) return 0.0;
+        const sign: u32 = @as(u32, b & 0x80) << 24;
+        const em: u32 = b & 0x7F;
+        if (em >= 8) {
+            return @bitCast(sign | ((em + 960) << 20));
+        }
+        const sub_scale: f32 = @bitCast(sign | 0x3B000000);
+        return @as(f32, @floatFromInt(em)) * sub_scale;
+    }
+
+    pub fn readAsI64(self: *const SafetensorsDir, allocator: std.mem.Allocator, name: []const u8) ![]i64 {
+        const t = self.get(name) orelse {
+            std.debug.print("Missing safetensors I64 tensor: {s}\n", .{name});
+            return error.MissingTensor;
+        };
+        const raw = self.getBytes(t);
+        const n = t.nElems();
+        const out = try allocator.alloc(i64, n);
+        switch (t.dtype) {
+            .i64 => {
+                for (0..n) |i| out[i] = std.mem.readInt(i64, raw[i * 8 ..][0..8], .little);
+            },
+            .i32 => {
+                for (0..n) |i| out[i] = @intCast(std.mem.readInt(i32, raw[i * 4 ..][0..4], .little));
+            },
+            else => return error.UnsupportedDtype,
+        }
+        return out;
     }
 
     /// Convert a BF16 or F32 safetensors tensor to an F32 host slice with optional transform!
@@ -366,6 +470,98 @@ pub const SafetensorsDir = struct {
             if (th) |h| h.join();
         }
         return .{ .fp8 = fp8, .scales = scales };
+    }
+
+    /// Multithreaded symmetric Group-32 INT4 quantizer for ultra-fast speculative MTP draft lm_head (831 GB/s on V100!).
+    /// Packs pairs of 4-bit nibbles (q + 8 in [1..15], representing [-7..+7]) with FP16 per-32-element scales.
+    pub fn quantizeBf16ToInt4G32(
+        allocator: std.mem.Allocator,
+        bf16_raw: []const u8,
+        N: usize,
+        K: usize,
+    ) !struct { q4: []u8, scales_f16: []u16 } {
+        const n_grp = K / 32;
+        const half_k = K / 2;
+        const q4 = try allocator.alloc(u8, N * half_k);
+        errdefer allocator.free(q4);
+        const scales_f16 = try allocator.alloc(u16, N * n_grp);
+        errdefer allocator.free(scales_f16);
+
+        const Worker = struct {
+            bf16_raw: []const u8,
+            q4: []u8,
+            scales_f16: []u16,
+            K: usize,
+            n_grp: usize,
+            half_k: usize,
+            r_start: usize,
+            r_end: usize,
+
+            fn quantNib(v: f32, inv_sc: f32) u8 {
+                const s = @round(v * inv_sc);
+                const c = @max(@as(f32, -7.0), @min(@as(f32, 7.0), s));
+                const qi: i32 = @as(i32, @intFromFloat(c)) + 8;
+                return @intCast(qi);
+            }
+
+            fn run(w: @This()) void {
+                var vals: [32]f32 = undefined;
+                for (w.r_start..w.r_end) |r| {
+                    const row_in = r * w.K * 2;
+                    const row_q4 = r * w.half_k;
+                    const row_sc = r * w.n_grp;
+                    for (0..w.n_grp) |g| {
+                        const base = row_in + g * 64;
+                        var amax: f32 = 0.0;
+                        for (0..32) |i| {
+                            const bits = std.mem.readInt(u16, w.bf16_raw[base + i * 2 ..][0..2], .little);
+                            const v = bf16ToF32(bits);
+                            vals[i] = v;
+                            const av = @abs(v);
+                            if (av > amax) amax = av;
+                        }
+                        const sc_f16: f16 = @floatCast(amax / 7.0);
+                        const sc_round: f32 = @floatCast(sc_f16);
+                        const inv_sc: f32 = if (sc_round > 0.0) (1.0 / sc_round) else 0.0;
+                        w.scales_f16[row_sc + g] = @bitCast(sc_f16);
+
+                        const dst = row_q4 + g * 16;
+                        for (0..16) |j| {
+                            const lo = quantNib(vals[j * 2], inv_sc);
+                            const hi = quantNib(vals[j * 2 + 1], inv_sc);
+                            w.q4[dst + j] = lo | (hi << 4);
+                        }
+                    }
+                }
+            }
+        };
+
+        const n_threads: usize = @min(16, @max(1, N / 256));
+        var threads: [16]?std.Thread = [_]?std.Thread{null} ** 16;
+        const per = (N + n_threads - 1) / n_threads;
+        for (0..n_threads) |t| {
+            const s = t * per;
+            if (s >= N) break;
+            const e = @min(N, s + per);
+            const w = Worker{
+                .bf16_raw = bf16_raw,
+                .q4 = q4,
+                .scales_f16 = scales_f16,
+                .K = K,
+                .n_grp = n_grp,
+                .half_k = half_k,
+                .r_start = s,
+                .r_end = e,
+            };
+            threads[t] = std.Thread.spawn(.{}, Worker.run, .{w}) catch blk: {
+                w.run();
+                break :blk null;
+            };
+        }
+        for (threads) |th| {
+            if (th) |h| h.join();
+        }
+        return .{ .q4 = q4, .scales_f16 = scales_f16 };
     }
 
     pub fn f32ToFp8E4M3(x: f32) u8 {

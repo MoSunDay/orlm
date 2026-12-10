@@ -12,14 +12,18 @@ pub const TemplateOptions = struct {
     reasoning_effort: []const u8 = "medium",
     tools_raw_json: ?[]const []const u8 = null,
     add_generation_prompt: bool = true,
+    is_qwen4: bool = false,
 };
 
-/// Exact Qwen3.8 chat template formatter matching `tokenizer.chat_template` in Qwen3.8-27B GGUF.
+/// Exact Qwen3.8 & Qwen4 chat template formatter.
 pub fn applyChatTemplate(
     allocator: std.mem.Allocator,
     messages: []const ChatMessage,
     opts: TemplateOptions,
 ) ![]u8 {
+    if (opts.is_qwen4) {
+        return applyQwen4ChatTemplate(allocator, messages, opts);
+    }
     var out = std.ArrayList(u8).init(allocator);
     errdefer out.deinit();
 
@@ -118,6 +122,71 @@ pub fn applyChatTemplate(
             try out.appendSlice("<think>\n");
         } else {
             try out.appendSlice("<think>\n\n</think>\n\n");
+        }
+    }
+
+    return out.toOwnedSlice();
+}
+
+fn applyQwen4ChatTemplate(
+    allocator: std.mem.Allocator,
+    messages: []const ChatMessage,
+    opts: TemplateOptions,
+) ![]u8 {
+    var out = std.ArrayList(u8).init(allocator);
+    errdefer out.deinit();
+
+    const effort: []const u8 = if (!opts.enable_thinking or std.mem.eql(u8, opts.reasoning_effort, "off"))
+        "off"
+    else if (std.mem.eql(u8, opts.reasoning_effort, "xhigh") or
+        std.mem.eql(u8, opts.reasoning_effort, "low") or
+        std.mem.eql(u8, opts.reasoning_effort, "high"))
+        opts.reasoning_effort
+    else
+        "high";
+
+    try out.appendSlice("<|im_start|>system\nReasoning effort is set to ");
+    try out.appendSlice(effort);
+    try out.append('.');
+    if (opts.tools_raw_json) |tools| {
+        if (tools.len > 0) {
+            try out.appendSlice("\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\nYou are provided with function signatures within <tools></tools> XML tags:\n<tools>\n");
+            for (tools) |t| {
+                try out.appendSlice(t);
+                try out.append('\n');
+            }
+            try out.appendSlice("</tools>\n\nIf you choose to call a function, use exactly this format:\n<tool_call>\n<function={function-name}>\n<parameter={parameter-name}>\n{parameter-value}\n</parameter>\n</function>\n</tool_call>");
+        }
+    }
+    try out.appendSlice("<|im_end|>\n");
+
+    for (messages) |msg| {
+        const role = if (std.mem.eql(u8, msg.role, "developer")) "system" else msg.role;
+        if (std.mem.eql(u8, role, "system") or std.mem.eql(u8, role, "user")) {
+            try out.appendSlice("<|im_start|>");
+            try out.appendSlice(role);
+            try out.append('\n');
+            try out.appendSlice(msg.content);
+            try out.appendSlice("<|im_end|>\n");
+        } else if (std.mem.eql(u8, role, "assistant")) {
+            const content = std.mem.trim(u8, msg.content, " \t\r\n");
+            const rc_trimmed = if (msg.reasoning_content) |rc| std.mem.trim(u8, rc, " \t\r\n") else "";
+            try out.appendSlice("<|im_start|>assistant\n<think>");
+            try out.appendSlice(rc_trimmed);
+            try out.appendSlice("</think>");
+            try out.appendSlice(content);
+            try out.appendSlice("<|im_end|>\n");
+        } else if (std.mem.eql(u8, role, "tool")) {
+            try out.appendSlice("<|im_start|>tool\n");
+            try out.appendSlice(msg.content);
+            try out.appendSlice("\n<|im_end|>\n");
+        }
+    }
+
+    if (opts.add_generation_prompt) {
+        try out.appendSlice("<|im_start|>assistant\n<think>");
+        if (std.mem.eql(u8, effort, "off")) {
+            try out.appendSlice("</think>");
         }
     }
 

@@ -22,6 +22,8 @@ orlm_cuda_ctx_t* orlm_cuda_init(int device_id) {
 
     if (cudaEventCreateWithFlags(&ctx->ev_compute_done, cudaEventDisableTiming) != cudaSuccess) goto fail;
     if (cudaEventCreateWithFlags(&ctx->ev_dma_done,     cudaEventDisableTiming) != cudaSuccess) goto fail;
+    if (cudaEventCreateWithFlags(&ctx->ev_p2p_src_done, cudaEventDisableTiming) != cudaSuccess) goto fail;
+    if (cudaEventCreateWithFlags(&ctx->ev_p2p_dst_done, cudaEventDisableTiming) != cudaSuccess) goto fail;
     for (int i = 0; i < 2; ++i) {
         if (cudaEventCreateWithFlags(&ctx->ev_deq_done[i],  cudaEventDisableTiming) != cudaSuccess) goto fail;
         if (cudaEventCreateWithFlags(&ctx->ev_comp_done[i], cudaEventDisableTiming) != cudaSuccess) goto fail;
@@ -45,11 +47,15 @@ void orlm_cuda_bind_thread(orlm_cuda_ctx_t* ctx) {
 
 void orlm_cuda_destroy(orlm_cuda_ctx_t* ctx) {
     if (!ctx) return;
+    cudaSetDevice(ctx->device_id);
+    if (ctx->p2p_bounce_host) cudaFreeHost(ctx->p2p_bounce_host);
     if (ctx->cublas) cublasDestroy(ctx->cublas);
     for (int i = 0; i < 2; ++i) {
         if (ctx->ev_deq_done[i])  cudaEventDestroy(ctx->ev_deq_done[i]);
         if (ctx->ev_comp_done[i]) cudaEventDestroy(ctx->ev_comp_done[i]);
     }
+    if (ctx->ev_p2p_dst_done) cudaEventDestroy(ctx->ev_p2p_dst_done);
+    if (ctx->ev_p2p_src_done) cudaEventDestroy(ctx->ev_p2p_src_done);
     if (ctx->ev_dma_done)     cudaEventDestroy(ctx->ev_dma_done);
     if (ctx->ev_compute_done) cudaEventDestroy(ctx->ev_compute_done);
     if (ctx->dma_stream)      cudaStreamDestroy(ctx->dma_stream);
@@ -83,6 +89,11 @@ void orlm_cuda_get_mem_info(size_t* free_bytes, size_t* total_bytes) {
     if (total_bytes) *total_bytes = t;
 }
 
+void orlm_cuda_get_mem_info_on(int device_id, size_t* free_bytes, size_t* total_bytes) {
+    cudaSetDevice(device_id);
+    orlm_cuda_get_mem_info(free_bytes, total_bytes);
+}
+
 void* orlm_cuda_malloc(size_t bytes) {
     void* p = nullptr;
     if (cudaMalloc(&p, bytes) != cudaSuccess) {
@@ -94,6 +105,52 @@ void* orlm_cuda_malloc(size_t bytes) {
 
 void orlm_cuda_free(void* ptr) {
     if (ptr) cudaFree(ptr);
+}
+
+void* orlm_cuda_malloc_on(int device_id, size_t bytes) {
+    if (cudaSetDevice(device_id) != cudaSuccess) return nullptr;
+    return orlm_cuda_malloc(bytes);
+}
+
+void orlm_cuda_free_on(int device_id, void* ptr) {
+    if (!ptr) return;
+    cudaSetDevice(device_id);
+    cudaFree(ptr);
+}
+
+int orlm_cuda_p2p_copy(orlm_cuda_ctx_t* dst_ctx, void* dst_dev, orlm_cuda_ctx_t* src_ctx, const void* src_dev, size_t bytes) {
+    if (bytes == 0) return 0;
+    if (dst_ctx->device_id == src_ctx->device_id) {
+        cudaSetDevice(dst_ctx->device_id);
+        return cudaMemcpyAsync(dst_dev, src_dev, bytes, cudaMemcpyDeviceToDevice, dst_ctx->compute_stream) == cudaSuccess ? 0 : -1;
+    }
+    // Always use pinned host bounce buffer for cross-GPU PP handoff!
+    // (PCIe PHB systems with ACS/IOMMU can report canAccessPeer=1 yet silently corrupt cudaMemcpyPeerAsync!)
+    // Use cross-GPU events so CPU never stalls between stages — GPU 1 launches overlap with GPU 0 execution!
+    if (dst_ctx->p2p_bounce_cap < bytes) {
+        if (dst_ctx->p2p_bounce_host) {
+            cudaSetDevice(dst_ctx->device_id);
+            cudaStreamSynchronize(dst_ctx->compute_stream);
+            cudaFreeHost(dst_ctx->p2p_bounce_host);
+        }
+        size_t alloc_sz = bytes < (4 * 1024 * 1024) ? (4 * 1024 * 1024) : bytes;
+        if (cudaHostAlloc(&dst_ctx->p2p_bounce_host, alloc_sz, cudaHostAllocPortable) != cudaSuccess) {
+            dst_ctx->p2p_bounce_host = nullptr;
+            dst_ctx->p2p_bounce_cap = 0;
+            return -1;
+        }
+        dst_ctx->p2p_bounce_cap = alloc_sz;
+    }
+    cudaSetDevice(src_ctx->device_id);
+    if (cudaStreamWaitEvent(src_ctx->compute_stream, dst_ctx->ev_p2p_dst_done, 0) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(dst_ctx->p2p_bounce_host, src_dev, bytes, cudaMemcpyDeviceToHost, src_ctx->compute_stream) != cudaSuccess) return -1;
+    if (cudaEventRecord(src_ctx->ev_p2p_src_done, src_ctx->compute_stream) != cudaSuccess) return -1;
+
+    cudaSetDevice(dst_ctx->device_id);
+    if (cudaStreamWaitEvent(dst_ctx->compute_stream, src_ctx->ev_p2p_src_done, 0) != cudaSuccess) return -1;
+    if (cudaMemcpyAsync(dst_dev, dst_ctx->p2p_bounce_host, bytes, cudaMemcpyHostToDevice, dst_ctx->compute_stream) != cudaSuccess) return -1;
+    if (cudaEventRecord(dst_ctx->ev_p2p_dst_done, dst_ctx->compute_stream) != cudaSuccess) return -1;
+    return 0;
 }
 
 void* orlm_cuda_host_alloc(size_t bytes) {
@@ -115,13 +172,27 @@ int orlm_cuda_memset(orlm_cuda_ctx_t* ctx, void* dst, int value, size_t bytes) {
 
 int orlm_cuda_h2d(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_host, size_t bytes) {
     if (bytes == 0) return 0;
-    return cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, ctx->compute_stream) == cudaSuccess ? 0 : -1;
+    cudaError_t e = cudaMemcpyAsync(dst_dev, src_host, bytes, cudaMemcpyHostToDevice, ctx->compute_stream);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_h2d failed (dev=%d dst=%p src=%p bytes=%zu): %s\n", ctx->device_id, dst_dev, src_host, bytes, cudaGetErrorString(e));
+        return -1;
+    }
+    return 0;
 }
 
 int orlm_cuda_d2h(orlm_cuda_ctx_t* ctx, void* dst_host, const void* src_dev, size_t bytes) {
     if (bytes == 0) return 0;
-    if (cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, ctx->compute_stream) != cudaSuccess) return -1;
-    return cudaStreamSynchronize(ctx->compute_stream) == cudaSuccess ? 0 : -1;
+    cudaError_t e = cudaMemcpyAsync(dst_host, src_dev, bytes, cudaMemcpyDeviceToHost, ctx->compute_stream);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_d2h memcpy failed (dev=%d dst=%p src=%p bytes=%zu): %s\n", ctx->device_id, dst_host, src_dev, bytes, cudaGetErrorString(e));
+        return -1;
+    }
+    e = cudaStreamSynchronize(ctx->compute_stream);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_d2h sync failed (dev=%d dst=%p src=%p bytes=%zu): %s\n", ctx->device_id, dst_host, src_dev, bytes, cudaGetErrorString(e));
+        return -1;
+    }
+    return 0;
 }
 
 int orlm_cuda_d2d(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_dev, size_t bytes) {
@@ -162,14 +233,19 @@ int orlm_cuda_compute_wait_dequant(orlm_cuda_ctx_t* ctx, int slot) {
 }
 
 struct orlm_cuda_graph {
+    int             device_id;
     cudaGraph_t     graph;
     cudaGraphExec_t exec;
 };
 
 orlm_cuda_graph_t* orlm_cuda_graph_begin(orlm_cuda_ctx_t* ctx) {
+    cudaSetDevice(ctx->device_id);
     orlm_cuda_graph_t* g = (orlm_cuda_graph_t*)calloc(1, sizeof(orlm_cuda_graph_t));
     if (!g) return nullptr;
-    if (cudaStreamBeginCapture(ctx->compute_stream, cudaStreamCaptureModeRelaxed) != cudaSuccess) {
+    g->device_id = ctx->device_id;
+    cudaError_t e = cudaStreamBeginCapture(ctx->compute_stream, cudaStreamCaptureModeRelaxed);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_graph_begin failed (dev=%d): %s\n", ctx->device_id, cudaGetErrorString(e));
         free(g);
         return nullptr;
     }
@@ -177,17 +253,33 @@ orlm_cuda_graph_t* orlm_cuda_graph_begin(orlm_cuda_ctx_t* ctx) {
 }
 
 int orlm_cuda_graph_end(orlm_cuda_ctx_t* ctx, orlm_cuda_graph_t* g) {
-    if (cudaStreamEndCapture(ctx->compute_stream, &g->graph) != cudaSuccess) return -1;
-    if (cudaGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0) != cudaSuccess) return -1;
+    cudaSetDevice(ctx->device_id);
+    cudaError_t e = cudaStreamEndCapture(ctx->compute_stream, &g->graph);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_graph_end EndCapture failed (dev=%d): %s\n", ctx->device_id, cudaGetErrorString(e));
+        return -1;
+    }
+    e = cudaGraphInstantiate(&g->exec, g->graph, nullptr, nullptr, 0);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_graph_end Instantiate failed (dev=%d): %s\n", ctx->device_id, cudaGetErrorString(e));
+        return -1;
+    }
     return 0;
 }
 
 int orlm_cuda_graph_launch(orlm_cuda_ctx_t* ctx, orlm_cuda_graph_t* g) {
-    return cudaGraphLaunch(g->exec, ctx->compute_stream) == cudaSuccess ? 0 : -1;
+    cudaSetDevice(ctx->device_id);
+    cudaError_t e = cudaGraphLaunch(g->exec, ctx->compute_stream);
+    if (e != cudaSuccess) {
+        fprintf(stderr, "orlm_cuda_graph_launch failed (dev=%d): %s\n", ctx->device_id, cudaGetErrorString(e));
+        return -1;
+    }
+    return 0;
 }
 
 void orlm_cuda_graph_destroy(orlm_cuda_graph_t* g) {
     if (!g) return;
+    cudaSetDevice(g->device_id);
     if (g->exec)  cudaGraphExecDestroy(g->exec);
     if (g->graph) cudaGraphDestroy(g->graph);
     free(g);

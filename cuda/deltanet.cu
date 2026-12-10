@@ -68,13 +68,31 @@ __global__ void k_gdn_conv_state_update(
     conv_state_dst[2 * conv_dim + c] = s2;
 }
 
-// ============================================================================
-// 2. Fused Gated DeltaNet Decode / Verify Kernel (M = 1..4, + rs_replay!)
-//    State layout: ssm_state[h][col][i] where col in [0..127], i in [0..127]
-//    Grid: (H_v=48, 8) = 384 CTAs; Block: (32, 4) = 128 threads (4 warps)
-//    Each warp handles 4 columns (8 lanes/col, 16 rows/lane = 128 rows)
-//    => 16 cols/CTA * 8 CTAs/head = 128 cols!
-// ============================================================================
+__global__ void k_gdn_conv1d_silu_batched(
+    const float* __restrict__ qkv_in,
+    const float* __restrict__ conv_w,
+    uint8_t* __restrict__ conv_state_slab,
+    size_t slot_stride_bytes,
+    float* __restrict__ qkv_out,
+    int B, int conv_dim, orlm_batch_meta_t meta)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= conv_dim || b >= B) return;
+
+    float* cs = (float*)(conv_state_slab + (size_t)meta.slot[b] * slot_stride_bytes);
+    const float s0 = cs[0 * conv_dim + c];
+    const float s1 = cs[1 * conv_dim + c];
+    const float s2 = cs[2 * conv_dim + c];
+    const float x  = qkv_in[(size_t)b * conv_dim + c];
+    const float4 w = ((const float4*)conv_w)[c];
+    const float acc = s0 * w.x + s1 * w.y + s2 * w.z + x * w.w;
+    qkv_out[(size_t)b * conv_dim + c] = acc / (1.0f + expf(-acc));
+    cs[0 * conv_dim + c] = s1;
+    cs[1 * conv_dim + c] = s2;
+    cs[2 * conv_dim + c] = x;
+}
+
 static __device__ __forceinline__ float gdn_l2_inv_norm_128(const float* row, int lane, float eps) {
     // All 32 lanes cooperate on 128 floats (float4 per lane)
     const float4 x = ((const float4*)row)[lane];
@@ -83,6 +101,93 @@ static __device__ __forceinline__ float gdn_l2_inv_norm_128(const float* row, in
     return rsqrtf(sq + eps);
 }
 
+__global__ void k_gdn_decode_core_batched(
+    const float* __restrict__ qkv_conv_silu, // [B, conv_dim]
+    const float* __restrict__ alpha_raw,     // [B, H_v]
+    const float* __restrict__ beta_raw,      // [B, H_v]
+    const float* __restrict__ dt_bias,       // [H_v]
+    const float* __restrict__ ssm_a,         // [H_v]
+    uint8_t* __restrict__ ssm_state_slab,    // slot 0's ssm_state for this layer
+    size_t slot_stride_bytes,
+    float* __restrict__ raw_out,             // [B, H_v, 128]
+    int H_k, int H_v, float eps, int head_grouped,
+    orlm_batch_meta_t meta)
+{
+    constexpr int D = 128;
+    constexpr int COLS_PER_WARP = 4;
+    constexpr int LANES_PER_COL = 32 / COLS_PER_WARP; // 8
+    constexpr int ROWS_PER_LANE = D / LANES_PER_COL;   // 16
+
+    const int h = blockIdx.x;
+    const int b = blockIdx.z;
+    const int hk = head_grouped ? (h / (H_v / H_k)) : (h % H_k);
+    const int lane = threadIdx.x;
+    const int warp = threadIdx.y;
+    const int col_in_warp = lane / LANES_PER_COL;
+    const int lane_in_col = lane % LANES_PER_COL;
+    const int col = (blockIdx.y * blockDim.y + warp) * COLS_PER_WARP + col_in_warp;
+
+    float* ssm_state = (float*)(ssm_state_slab + (size_t)meta.slot[b] * slot_stride_bytes);
+    float* state_col = ssm_state + ((size_t)h * D + col) * D;
+    float s_reg[ROWS_PER_LANE];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_LANE; ++r) {
+        s_reg[r] = state_col[r * LANES_PER_COL + lane_in_col];
+    }
+
+    const int conv_dim = H_k * D * 2 + H_v * D;
+    const float qk_scale = 0.08838834764831845f;
+    const float* row_qkv = qkv_conv_silu + (size_t)b * conv_dim;
+    const float* q_ptr = row_qkv + hk * D;
+    const float* k_ptr = row_qkv + (H_k + hk) * D;
+    const float* v_ptr = row_qkv + (2 * H_k + h) * D;
+
+    const float inv_q = gdn_l2_inv_norm_128(q_ptr, lane, eps);
+    const float inv_k = gdn_l2_inv_norm_128(k_ptr, lane, eps);
+
+    float q_reg[ROWS_PER_LANE];
+    float k_reg[ROWS_PER_LANE];
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_LANE; ++r) {
+        int i = r * LANES_PER_COL + lane_in_col;
+        q_reg[r] = q_ptr[i] * inv_q;
+        k_reg[r] = k_ptr[i] * inv_k;
+    }
+
+    const float bv = 1.0f / (1.0f + expf(-beta_raw[(size_t)b * H_v + h]));
+    const float al = alpha_raw[(size_t)b * H_v + h] + dt_bias[h];
+    const float sp = (al > 20.0f) ? al : log1pf(expf(al));
+    const float gv = expf(sp * ssm_a[h]);
+    const float vc = v_ptr[col];
+
+    float kv_part = 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_LANE; ++r) {
+        kv_part += s_reg[r] * k_reg[r];
+    }
+    const float kv_col = orlm_subwarp_reduce_sum<LANES_PER_COL>(kv_part);
+    const float delta = (vc - gv * kv_col) * bv;
+
+    float out_part = 0.0f;
+#pragma unroll
+    for (int r = 0; r < ROWS_PER_LANE; ++r) {
+        s_reg[r] = gv * s_reg[r] + k_reg[r] * delta;
+        out_part += s_reg[r] * q_reg[r];
+        state_col[r * LANES_PER_COL + lane_in_col] = s_reg[r];
+    }
+    const float out_col = orlm_subwarp_reduce_sum<LANES_PER_COL>(out_part) * qk_scale;
+    if (lane_in_col == 0) {
+        raw_out[((size_t)b * H_v + h) * D + col] = out_col;
+    }
+}
+
+// ============================================================================
+// 2. Fused Gated DeltaNet Decode / Verify Kernel (M = 1..4, + rs_replay!)
+//    State layout: ssm_state[h][col][i] where col in [0..127], i in [0..127]
+//    Grid: (H_v=48, 8) = 384 CTAs; Block: (32, 4) = 128 threads (4 warps)
+//    Each warp handles 4 columns (8 lanes/col, 16 rows/lane = 128 rows)
+//    => 16 cols/CTA * 8 CTAs/head = 128 cols!
+// ============================================================================
 __global__ void k_gdn_decode_core(
     const float* __restrict__ qkv_conv_silu, // [M, 10240]: Q[2048], K[2048], V[6144]
     const float* __restrict__ alpha_raw,     // [M, 48]
@@ -94,12 +199,15 @@ __global__ void k_gdn_decode_core(
     int M, int H_k, int H_v, float eps, int head_grouped,
     float* __restrict__ pk, float* __restrict__ pv,
     float* __restrict__ pg, float* __restrict__ pb,
-    int n_replay, int save_pending)
+    const float* __restrict__ r_pk, const float* __restrict__ r_pv,
+    const float* __restrict__ r_pg, const float* __restrict__ r_pb,
+    int n_replay_imm, const int32_t* __restrict__ n_replay_dev, int save_pending)
 {
     constexpr int D = 128;
     constexpr int COLS_PER_WARP = 4;
     constexpr int LANES_PER_COL = 32 / COLS_PER_WARP; // 8
     constexpr int ROWS_PER_LANE = D / LANES_PER_COL;   // 16
+    const int n_replay = n_replay_dev ? *n_replay_dev : n_replay_imm;
 
     const int h   = blockIdx.x; // 0..47
     const int hk  = head_grouped ? (h / (H_v / H_k)) : (h % H_k);
@@ -116,13 +224,13 @@ __global__ void k_gdn_decode_core(
         s_reg[r] = state_col[r * LANES_PER_COL + lane_in_col];
     }
 
-    // Step 1: Optional replay of accepted pending tokens from previous MTP step
-    if (n_replay > 0 && pk != nullptr) {
+    // Step 1: Optional replay of accepted pending tokens from previous MTP step (reads r_p* — race-free against Step 2 writes to p*!)
+    if (n_replay > 0 && r_pk != nullptr) {
         for (int t = 0; t < n_replay; ++t) {
-            const float* kt = pk + ((size_t)t * H_k + hk) * D;
-            const float  vc = pv[((size_t)t * H_v + h) * D + col];
-            const float  gv = expf(pg[(size_t)t * H_v + h]);
-            const float  bv = pb[(size_t)t * H_v + h];
+            const float* kt = r_pk + ((size_t)t * H_k + hk) * D;
+            const float  vc = r_pv[((size_t)t * H_v + h) * D + col];
+            const float  gv = expf(r_pg[(size_t)t * H_v + h]);
+            const float  bv = r_pb[(size_t)t * H_v + h];
 
             float k_reg[ROWS_PER_LANE];
             float kv_part = 0.0f;
@@ -240,7 +348,7 @@ __global__ void k_gdn_norm_gated(
     float* __restrict__ out_f32,
     half* __restrict__ out_f16,
     block_q8_1* __restrict__ out_q8_1,
-    int H_v, float eps, float extra_scale)
+    int H_v, float eps, float extra_scale, int gate_sigmoid)
 {
     const int h = blockIdx.x;
     const int m = blockIdx.y;
@@ -263,8 +371,9 @@ __global__ void k_gdn_norm_gated(
     __syncthreads();
 
     const float z = z_in[idx];
-    const float silu_z = z / (1.0f + expf(-z));
-    const float val = x * s_w[0] * norm_w[d] * silu_z;
+    const float sig_z = 1.0f / (1.0f + expf(-z));
+    const float gate_z = gate_sigmoid ? sig_z : (z * sig_z);
+    const float val = x * s_w[0] * norm_w[d] * gate_z;
 
     if (out_f32) out_f32[idx] = val;
     if (out_f16) out_f16[idx] = __float2half(val);
@@ -566,7 +675,7 @@ __global__ void k_gdn_chunk_out_norm_gated(
     const float* __restrict__ norm_w,    // [128]
     float* __restrict__ out_f32,
     half* __restrict__ out_f16,
-    int M, int H_v, float eps)
+    int M, int H_v, float eps, int gate_sigmoid)
 {
     const int h = blockIdx.x;
     const int t = blockIdx.y;
@@ -592,7 +701,9 @@ __global__ void k_gdn_chunk_out_norm_gated(
 
     const size_t out_idx = ((size_t)t * H_v + h) * 128 + d;
     const float z = z_in[out_idx];
-    const float val = x * s_w[0] * norm_w[d] * (z / (1.0f + expf(-z)));
+    const float sig_z = 1.0f / (1.0f + expf(-z));
+    const float gate_z = gate_sigmoid ? sig_z : (z * sig_z);
+    const float val = x * s_w[0] * norm_w[d] * gate_z;
 
     if (out_f32) out_f32[out_idx] = val;
     if (out_f16) out_f16[out_idx] = __float2half(val);
@@ -678,6 +789,7 @@ int orlm_gdn_decode_fused(
     void*        out_q8_1,
     int M, int H_k, int H_v, int head_dim, float eps,
     int head_grouped,
+    int gate_sigmoid,
     const orlm_gdn_replay_t* replay)
 {
     (void)head_dim;
@@ -686,7 +798,12 @@ int orlm_gdn_decode_fused(
     float* pv = replay ? replay->pv : nullptr;
     float* pg = replay ? replay->pg : nullptr;
     float* pb = replay ? replay->pb : nullptr;
+    const float* r_pk = replay ? (replay->r_pk ? replay->r_pk : replay->pk) : nullptr;
+    const float* r_pv = replay ? (replay->r_pv ? replay->r_pv : replay->pv) : nullptr;
+    const float* r_pg = replay ? (replay->r_pg ? replay->r_pg : replay->pg) : nullptr;
+    const float* r_pb = replay ? (replay->r_pb ? replay->r_pb : replay->pb) : nullptr;
     int n_rep = replay ? replay->n_replay : 0;
+    const int32_t* n_rep_dev = replay ? replay->n_replay_dev : nullptr;
     int savep = replay ? replay->save_pending : 0;
 
     // Raw output written into out_f32 temporarily, then in-place RMSNormGated!
@@ -695,11 +812,63 @@ int orlm_gdn_decode_fused(
     k_gdn_decode_core<<<grid_core, block_core, 0, s>>>(
         qkv_conv_silu, alpha_raw, beta_raw, dt_bias, ssm_a,
         ssm_state, out_f32, M, H_k, H_v, eps, head_grouped,
-        pk, pv, pg, pb, n_rep, savep);
+        pk, pv, pg, pb, r_pk, r_pv, r_pg, r_pb, n_rep, n_rep_dev, savep);
 
     dim3 grid_norm(H_v, M);
     k_gdn_norm_gated<<<grid_norm, 128, 0, s>>>(
-        out_f32, z_in, ssm_norm_w, out_f32, nullptr, (block_q8_1*)out_q8_1, H_v, eps, 1.0f);
+        out_f32, z_in, ssm_norm_w, out_f32, nullptr, (block_q8_1*)out_q8_1, H_v, eps, 1.0f, gate_sigmoid);
+
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_gdn_conv1d_silu_batched(
+    orlm_cuda_ctx_t* ctx,
+    const float* qkv_in,
+    const float* conv_w,
+    void* conv_state_slab,
+    size_t slot_stride_bytes,
+    float* qkv_out,
+    int B, int conv_dim, int d_conv,
+    orlm_batch_meta_t meta)
+{
+    (void)d_conv;
+    cudaStream_t s = ctx->compute_stream;
+    dim3 grid((conv_dim + 255) / 256, B);
+    k_gdn_conv1d_silu_batched<<<grid, 256, 0, s>>>(
+        qkv_in, conv_w, (uint8_t*)conv_state_slab, slot_stride_bytes, qkv_out, B, conv_dim, meta);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_gdn_decode_fused_batched(
+    orlm_cuda_ctx_t* ctx,
+    const float* qkv_conv_silu,
+    const float* z_in,
+    const float* alpha_raw,
+    const float* beta_raw,
+    const float* dt_bias,
+    const float* ssm_a,
+    const float* ssm_norm_w,
+    void*        ssm_state_slab,
+    size_t       slot_stride_bytes,
+    float*       out_f32,
+    void*        out_q8_1,
+    int B, int H_k, int H_v, int head_dim, float eps,
+    int head_grouped,
+    int gate_sigmoid,
+    orlm_batch_meta_t meta)
+{
+    (void)head_dim;
+    cudaStream_t s = ctx->compute_stream;
+    dim3 grid_core(H_v, 8, B);
+    dim3 block_core(32, 4);
+    k_gdn_decode_core_batched<<<grid_core, block_core, 0, s>>>(
+        qkv_conv_silu, alpha_raw, beta_raw, dt_bias, ssm_a,
+        (uint8_t*)ssm_state_slab, slot_stride_bytes, out_f32,
+        H_k, H_v, eps, head_grouped, meta);
+
+    dim3 grid_norm(H_v, B);
+    k_gdn_norm_gated<<<grid_norm, 128, 0, s>>>(
+        out_f32, z_in, ssm_norm_w, out_f32, nullptr, (block_q8_1*)out_q8_1, H_v, eps, 1.0f, gate_sigmoid);
 
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
@@ -713,12 +882,16 @@ int orlm_gdn_flush_pending(
 {
     (void)head_dim;
     if (!replay || replay->n_replay <= 0) return 0;
+    const float* r_pk = replay->r_pk ? replay->r_pk : replay->pk;
+    const float* r_pv = replay->r_pv ? replay->r_pv : replay->pv;
+    const float* r_pg = replay->r_pg ? replay->r_pg : replay->pg;
+    const float* r_pb = replay->r_pb ? replay->r_pb : replay->pb;
     dim3 grid_core(H_v, 8);
     dim3 block_core(32, 4);
     k_gdn_decode_core<<<grid_core, block_core, 0, ctx->compute_stream>>>(
         nullptr, nullptr, nullptr, nullptr, nullptr,
         ssm_state, nullptr, 0, H_k, H_v, 1e-6f, head_grouped,
-        replay->pk, replay->pv, replay->pg, replay->pb, replay->n_replay, 0);
+        nullptr, nullptr, nullptr, nullptr, r_pk, r_pv, r_pg, r_pb, replay->n_replay, nullptr, 0);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
@@ -737,7 +910,8 @@ int orlm_gdn_prefill_chunked(
     void*        workspace,
     size_t       workspace_bytes,
     int M, int H_k, int H_v, int head_dim, float eps,
-    int head_grouped)
+    int head_grouped,
+    int gate_sigmoid)
 {
     (void)head_dim;
     // For tiny M < 16, decode kernel is already optimal (<0.1ms) and needs zero workspace!
@@ -748,10 +922,10 @@ int orlm_gdn_prefill_chunked(
         k_gdn_decode_core<<<grid_core, block_core, 0, s>>>(
             qkv_conv_silu, alpha_raw, beta_raw, dt_bias, ssm_a,
             ssm_state, out_f32, M, H_k, H_v, eps, head_grouped,
-            nullptr, nullptr, nullptr, nullptr, 0, 0);
+            nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, 0, nullptr, 0);
         dim3 grid_norm(H_v, M);
         k_gdn_norm_gated<<<grid_norm, 128, 0, s>>>(
-            out_f32, z_in, ssm_norm_w, out_f32, (half*)out_f16, nullptr, H_v, eps, 1.0f);
+            out_f32, z_in, ssm_norm_w, out_f32, (half*)out_f16, nullptr, H_v, eps, 1.0f, gate_sigmoid);
         return cudaGetLastError() == cudaSuccess ? 0 : -1;
     }
 
@@ -897,7 +1071,7 @@ int orlm_gdn_prefill_chunked(
     {
         dim3 grid(H_v, M);
         k_gdn_chunk_out_norm_gated<<<grid, 128, 0, s>>>(
-            O_f32, z_in, ssm_norm_w, out_f32, (half*)out_f16, M, H_v, eps);
+            O_f32, z_in, ssm_norm_w, out_f32, (half*)out_f16, M, H_v, eps, gate_sigmoid);
     }
 
     return cudaGetLastError() == cudaSuccess ? 0 : -1;

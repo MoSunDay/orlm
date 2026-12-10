@@ -297,6 +297,18 @@ __global__ void k_embed_f16(const half* __restrict__ embd, const int32_t* __rest
     }
 }
 
+__global__ void k_embed_bf16(const uint16_t* __restrict__ embd, const int32_t* __restrict__ ids,
+                             float* __restrict__ out, int M, int n_embd) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int32_t tok = ids[m];
+    const uint16_t* row = embd + (size_t)tok * n_embd;
+    float* dst = out + (size_t)m * n_embd;
+    for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+        dst[i] = __uint_as_float(((uint32_t)row[i]) << 16);
+    }
+}
+
 extern "C" {
 
 int orlm_embed_lookup(
@@ -323,6 +335,9 @@ int orlm_embed_lookup(
             break;
         case ORLM_TYPE_F16:
             k_embed_f16<<<M, 256, 0, s>>>((const half*)embd_weight, token_ids_dev, out_f32, M, n_embd);
+            break;
+        case ORLM_TYPE_BF16:
+            k_embed_bf16<<<M, 256, 0, s>>>((const uint16_t*)embd_weight, token_ids_dev, out_f32, M, n_embd);
             break;
         default:
             fprintf(stderr, "orlm_embed_lookup: unsupported qtype %d\n", qtype);

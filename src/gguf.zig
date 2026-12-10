@@ -114,10 +114,49 @@ pub const ModelConfig = struct {
     bos_token_id: i32 = 248044,
     eos_token_id: i32 = 248046,
     pad_token_id: i32 = 248055,
+    // Qwen4 MoE / Hyper-Connection / PLE / QSA fields
+    is_qwen4: bool = false,
+    hc_count: u32 = 1,
+    hc_lowrank: u32 = 0,
+    num_experts: u32 = 0,
+    num_experts_per_tok: u32 = 0,
+    moe_intermediate_size: u32 = 0,
+    shared_expert_intermediate_size: u32 = 0,
+    gdn_gate_sigmoid: bool = false,
+    ple_layer_id: i32 = -1, // 0-indexed layer id (e.g. 1 when ple_layer_ids=[2])
+    ple_embed_dim: u32 = 0,
+    ple_conv_kernel_size: u32 = 4,
+    ngram_size: u32 = 3,
+    heads_per_ngram: u32 = 8,
+    ngram_eos_token_id: i32 = 248044,
+    split_ngram_parts: u32 = 128,
+    make_ngram_vocab_size_divisible_by: u32 = 512,
+    indexer_n_heads: u32 = 0,
+    indexer_kv_heads: u32 = 0,
+    indexer_head_dim: u32 = 0,
+    indexer_budget: u32 = 0,
+    indexer_compress_ratio: u32 = 4,
+    has_layer_types: bool = false,
+    layer_types_mask: u64 = 0, // bit il = 1 => linear_attention (recurrent), 0 => full_attention
 
     pub fn isRecurrent(self: ModelConfig, il: u32) bool {
         if (il >= self.block_count) return false; // MTP layers are full attention
+        if (self.has_layer_types and il < 64) {
+            return ((self.layer_types_mask >> @intCast(il)) & 1) != 0;
+        }
         return ((il + 1) % self.full_attention_interval) != 0;
+    }
+
+    pub fn isMoe(self: ModelConfig) bool {
+        return self.num_experts > 0;
+    }
+
+    pub fn hasQsa(self: ModelConfig) bool {
+        return self.indexer_n_heads > 0 and self.indexer_budget > 0;
+    }
+
+    pub fn hcDim(self: ModelConfig) usize {
+        return @as(usize, self.hc_count) * self.embedding_length;
     }
 
     pub fn numAttnLayers(self: ModelConfig) u32 {

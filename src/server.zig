@@ -4,6 +4,49 @@ const chat_template = @import("chat_template.zig");
 const model = @import("model.zig");
 const sampler = @import("sampler.zig");
 const salt_cache = @import("salt_cache.zig");
+const metrics = @import("metrics.zig");
+const batch_policy = @import("batch_policy.zig");
+
+const BatchRequest = struct {
+    prompt_ids: []const i32,
+    salt: ?[]const u8,
+    sp: sampler.SamplingParams,
+    stops: []const i32,
+    endpoint: metrics.Endpoint,
+    out_tokens: *std.ArrayList(i32),
+
+    mu: std.Thread.Mutex = .{},
+    cond: std.Thread.Condition = .{},
+    stream_q: ?*std.ArrayList(i32) = null,
+    cancelled: bool = false,
+    done: bool = false,
+    err: ?anyerror = null,
+    stats: model.GenerateStats = .{},
+
+    fn pushStreamToken(raw: ?*anyopaque, tok_id: i32) bool {
+        const self: *BatchRequest = @ptrCast(@alignCast(raw.?));
+        self.mu.lock();
+        defer self.mu.unlock();
+        if (self.cancelled) return false;
+        if (self.stream_q) |sq| {
+            sq.append(tok_id) catch {
+                self.cancelled = true;
+                return false;
+            };
+            self.cond.signal();
+        }
+        return true;
+    }
+
+    fn finish(self: *BatchRequest, stats: model.GenerateStats, err_opt: ?anyerror) void {
+        self.mu.lock();
+        self.stats = stats;
+        self.err = err_opt;
+        self.done = true;
+        self.cond.signal();
+        self.mu.unlock();
+    }
+};
 
 pub const Server = struct {
     allocator: std.mem.Allocator,
@@ -12,7 +55,32 @@ pub const Server = struct {
     model_name: []const u8,
     host: []const u8,
     port: u16,
-    mu: std.Thread.Mutex = .{},
+    engine_mu: std.Thread.Mutex = .{},
+    queue_mu: std.Thread.Mutex = .{},
+    queue_cond: std.Thread.Condition = .{},
+    pending: std.ArrayList(*BatchRequest),
+    reg: metrics.MetricsRegistry,
+
+    fn captureKvSaltSnapshot(engine: *model.Engine) metrics.KvSaltSnapshot {
+        const sm = &engine.salt_mgr;
+        return .{
+            .max_context_tokens = engine.maxContextTokens(),
+            .max_contexts = sm.max_contexts,
+            .active_contexts = sm.contexts.count(),
+            .gpu_kv_pages_used = sm.main_kv.usedCount(),
+            .gpu_kv_pages_total = sm.main_kv.max_pages,
+            .host_ram_used_bytes = sm.host_arena.used_bytes,
+            .host_ram_capacity_bytes = sm.host_arena.capacity,
+            .disk_spill_used_bytes = sm.disk_used_bytes,
+            .salt_evictions_total = sm.stats.total_evictions,
+            .salt_restores_total = sm.stats.total_restores,
+            .salt_disk_spills_total = sm.stats.total_disk_spills,
+            .salt_disk_restores_total = sm.stats.total_disk_restores,
+            .salt_lru_purges_total = sm.stats.total_context_lru_purges,
+            .salt_prefix_hits_total = sm.stats.salt_prefix_hits,
+            .salt_prefix_tokens_saved_total = sm.stats.salt_prefix_tokens_saved,
+        };
+    }
 
     pub fn init(
         allocator: std.mem.Allocator,
@@ -29,16 +97,27 @@ pub const Server = struct {
             .model_name = model_name,
             .host = host,
             .port = port,
+            .pending = std.ArrayList(*BatchRequest).init(allocator),
+            .reg = metrics.MetricsRegistry.init(
+                model_name,
+                engine.use_mtp,
+                engine.mtp_draft_n,
+                engine.stages.len,
+                captureKvSaltSnapshot(engine),
+            ),
         };
     }
 
     pub fn run(self: *Server) !void {
+        const sched_th = try std.Thread.spawn(.{}, schedulerLoop, .{self});
+        sched_th.detach();
+
         const addr = try std.net.Address.parseIp(self.host, self.port);
         var listener = try addr.listen(.{ .reuse_address = true, .kernel_backlog = 128 });
         defer listener.deinit();
 
-        std.debug.print("[ORLM] HTTP server listening on http://{s}:{d} (model={s})\n", .{
-            self.host, self.port, self.model_name,
+        std.debug.print("[ORLM] HTTP server listening on http://{s}:{d} (model={s}, max_batch={d})\n", .{
+            self.host, self.port, self.model_name, self.engine.max_batch,
         });
 
         while (true) {
@@ -51,6 +130,186 @@ pub const Server = struct {
                 continue;
             };
             th.detach();
+        }
+    }
+
+    fn submitRequest(self: *Server, req: *BatchRequest) !void {
+        self.queue_mu.lock();
+        defer self.queue_mu.unlock();
+        try self.pending.append(req);
+        self.queue_cond.signal();
+    }
+
+    fn runRequestBlocking(self: *Server, req: *BatchRequest) !model.GenerateStats {
+        try self.submitRequest(req);
+        req.mu.lock();
+        while (!req.done) {
+            req.cond.wait(&req.mu);
+        }
+        const err_opt = req.err;
+        const st = req.stats;
+        req.mu.unlock();
+        if (err_opt) |e| return e;
+        return st;
+    }
+
+    /// Dedicated GPU Iteration-Level Continuous Batching Scheduler Thread!
+    /// - Single active request: runs full CUDA Graph + Adaptive MTP-5 fast path (zero regression).
+    /// - Concurrent requests (2..max_batch): batches decode across shared weights & retires/admits every iteration.
+    fn schedulerLoop(self: *Server) void {
+        var active_reqs: [model.MAX_BATCH]*BatchRequest = undefined;
+        var active_seqs: [model.MAX_BATCH]model.Engine.ActiveSeq = undefined;
+        var n_active: usize = 0;
+        const max_b = self.engine.max_batch;
+
+        while (true) {
+            // 1. Sleep while completely idle
+            if (n_active == 0) {
+                self.queue_mu.lock();
+                while (self.pending.items.len == 0) {
+                    self.queue_cond.wait(&self.queue_mu);
+                }
+                self.queue_mu.unlock();
+            }
+
+            // 2. Admit admissible pending requests up to `max_b`
+            while (n_active < max_b) {
+                var active_salts: [model.MAX_BATCH][]const u8 = undefined;
+                for (0..n_active) |i| {
+                    active_salts[i] = batch_policy.trimSalt(active_reqs[i].salt);
+                }
+
+                var popped: ?*BatchRequest = null;
+                var has_more_admissible = false;
+                self.queue_mu.lock();
+                var chosen_idx: ?usize = null;
+                for (self.pending.items, 0..) |cand, idx| {
+                    if (!batch_policy.saltConflictsWithActive(cand.salt, active_salts[0..n_active])) {
+                        chosen_idx = idx;
+                        break;
+                    }
+                }
+                if (chosen_idx) |ci| {
+                    popped = self.pending.orderedRemove(ci);
+                    if (n_active + 1 < max_b) {
+                        var next_salts: [model.MAX_BATCH][]const u8 = undefined;
+                        for (0..n_active) |i| next_salts[i] = active_salts[i];
+                        next_salts[n_active] = batch_policy.trimSalt(popped.?.salt);
+                        for (self.pending.items) |rem_cand| {
+                            if (!batch_policy.saltConflictsWithActive(rem_cand.salt, next_salts[0 .. n_active + 1])) {
+                                has_more_admissible = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.queue_mu.unlock();
+
+                const req = popped orelse break;
+
+                self.engine_mu.lock();
+                // If transitioning from single-stream MTP to batch > 1, flush pending GDN replay before prefilling new req!
+                if (n_active == 1 and (active_seqs[0].pending_replay_n > 0 or active_seqs[0].mtp_active)) {
+                    self.engine.flushSeqPending(&active_seqs[0]) catch {};
+                }
+
+                const prefer_slot0 = (n_active == 0);
+                const allow_mtp = self.engine.use_mtp and (n_active == 0) and !has_more_admissible;
+                const on_ctx: ?*anyopaque = if (req.stream_q != null) @ptrCast(req) else null;
+                const on_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool = if (req.stream_q != null) BatchRequest.pushStreamToken else null;
+
+                const seq_res = self.engine.beginSeq(
+                    req.prompt_ids,
+                    req.salt,
+                    prefer_slot0,
+                    allow_mtp,
+                    req.sp,
+                    req.stops,
+                    on_ctx,
+                    on_fn,
+                    req.out_tokens,
+                );
+                if (seq_res) |seq_val| {
+                    var seq = seq_val;
+                    if (seq.finished) {
+                        self.engine.retireSeq(&seq);
+                        self.recordGenMetrics(req.endpoint, seq.stats);
+                        self.engine_mu.unlock();
+                        req.finish(seq.stats, null);
+                    } else {
+                        active_reqs[n_active] = req;
+                        active_seqs[n_active] = seq;
+                        n_active += 1;
+                        self.engine_mu.unlock();
+                    }
+                } else |err| {
+                    const snap = captureKvSaltSnapshot(self.engine);
+                    self.engine_mu.unlock();
+                    self.reg.recordRequest(.{ .endpoint = req.endpoint, .ok = false }, snap);
+                    req.finish(.{}, err);
+                }
+            }
+
+            if (n_active == 0) continue;
+
+            // 3. Execute ONE GPU iteration (MTP+Graph when n_active == 1, Batched Decode when n_active >= 2)
+            self.engine_mu.lock();
+            if (n_active == 1) {
+                self.engine.stepSingleSeq(&active_seqs[0]) catch |err| {
+                    self.engine.retireSeq(&active_seqs[0]);
+                    const snap = captureKvSaltSnapshot(self.engine);
+                    self.reg.recordRequest(.{ .endpoint = active_reqs[0].endpoint, .ok = false }, snap);
+                    const bad_req = active_reqs[0];
+                    n_active = 0;
+                    self.engine_mu.unlock();
+                    bad_req.finish(.{}, err);
+                    continue;
+                };
+            } else {
+                self.engine.stepBatchedSeqs(active_seqs[0..n_active]) catch |err| {
+                    var failed_reqs: [model.MAX_BATCH]*BatchRequest = undefined;
+                    const nf = n_active;
+                    for (0..nf) |i| {
+                        self.engine.retireSeq(&active_seqs[i]);
+                        failed_reqs[i] = active_reqs[i];
+                    }
+                    const snap = captureKvSaltSnapshot(self.engine);
+                    n_active = 0;
+                    self.engine_mu.unlock();
+                    for (0..nf) |i| {
+                        self.reg.recordRequest(.{ .endpoint = failed_reqs[i].endpoint, .ok = false }, snap);
+                        failed_reqs[i].finish(.{}, err);
+                    }
+                    continue;
+                };
+            }
+
+            // 4. Retire any finished sequences immediately (frees slots for next iteration's admission!)
+            var done_reqs: [model.MAX_BATCH]*BatchRequest = undefined;
+            var done_stats: [model.MAX_BATCH]model.GenerateStats = undefined;
+            var n_done: usize = 0;
+            var idx: usize = 0;
+            while (idx < n_active) {
+                if (active_seqs[idx].finished) {
+                    self.engine.retireSeq(&active_seqs[idx]);
+                    self.recordGenMetrics(active_reqs[idx].endpoint, active_seqs[idx].stats);
+                    done_reqs[n_done] = active_reqs[idx];
+                    done_stats[n_done] = active_seqs[idx].stats;
+                    n_done += 1;
+                    n_active -= 1;
+                    if (idx < n_active) {
+                        active_reqs[idx] = active_reqs[n_active];
+                        active_seqs[idx] = active_seqs[n_active];
+                    }
+                } else {
+                    idx += 1;
+                }
+            }
+            self.engine_mu.unlock();
+
+            for (0..n_done) |d| {
+                done_reqs[d].finish(done_stats[d], null);
+            }
         }
     }
 
@@ -197,8 +456,8 @@ pub const Server = struct {
     }
 
     fn handleContexts(self: *Server, aa: std.mem.Allocator, stream: std.net.Stream) !void {
-        self.mu.lock();
-        defer self.mu.unlock();
+        self.engine_mu.lock();
+        defer self.engine_mu.unlock();
 
         var out = std.ArrayList(u8).init(aa);
         const w = out.writer();
@@ -209,8 +468,8 @@ pub const Server = struct {
                 self.engine.maxContextTokens(),
                 sm.max_contexts,
                 sm.contexts.count(),
-                self.engine.main_kv.usedCount(),
-                self.engine.main_kv.max_pages,
+                sm.main_kv.usedCount(),
+                sm.main_kv.max_pages,
                 sm.host_arena.used_bytes,
                 sm.host_arena.capacity,
                 sm.disk_used_bytes,
@@ -247,45 +506,28 @@ pub const Server = struct {
     }
 
     fn handleMetrics(self: *Server, aa: std.mem.Allocator, stream: std.net.Stream) !void {
-        self.mu.lock();
-        defer self.mu.unlock();
-        const sm = &self.engine.salt_mgr;
-        const body = try std.fmt.allocPrint(aa,
-            \\orlm_max_contexts {d}
-            \\orlm_active_contexts {d}
-            \\orlm_gpu_kv_pages_used {d}
-            \\orlm_gpu_kv_pages_total {d}
-            \\orlm_host_ram_used_bytes {d}
-            \\orlm_host_ram_capacity_bytes {d}
-            \\orlm_disk_spill_used_bytes {d}
-            \\orlm_salt_evictions_total {d}
-            \\orlm_salt_restores_total {d}
-            \\orlm_salt_disk_spills_total {d}
-            \\orlm_salt_disk_restores_total {d}
-            \\orlm_salt_lru_purges_total {d}
-            \\orlm_salt_prefix_hits_total {d}
-            \\orlm_salt_prefix_tokens_saved_total {d}
-            \\
-        , .{
-            sm.max_contexts,
-            sm.contexts.count(),
-            self.engine.main_kv.usedCount(),
-            self.engine.main_kv.max_pages,
-            sm.host_arena.used_bytes,
-            sm.host_arena.capacity,
-            sm.disk_used_bytes,
-            sm.stats.total_evictions,
-            sm.stats.total_restores,
-            sm.stats.total_disk_spills,
-            sm.stats.total_disk_restores,
-            sm.stats.total_context_lru_purges,
-            sm.stats.salt_prefix_hits,
-            sm.stats.salt_prefix_tokens_saved,
-        });
+        const body = try self.reg.formatPrometheus(aa);
         var hdr_buf: [256]u8 = undefined;
-        const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len});
+        const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len});
         try stream.writeAll(hdr);
         try stream.writeAll(body);
+    }
+
+    fn recordGenMetrics(self: *Server, endpoint: metrics.Endpoint, st: model.GenerateStats) void {
+        self.reg.recordRequest(.{
+            .endpoint = endpoint,
+            .ok = true,
+            .prompt_tokens = st.prompt_tokens,
+            .cached_tokens = st.cached_tokens,
+            .prefill_tokens = st.prefill_tokens,
+            .generated_tokens = st.generated_tokens,
+            .prefill_ms = st.prefill_ms,
+            .decode_ms = st.decode_ms,
+            .evict_restore_ms = st.evict_restore_ms,
+            .draft_total = st.draft_total,
+            .draft_accepted = st.draft_accepted,
+            .effective_mtp_draft = if (st.last_mtp_draft > 0) st.last_mtp_draft else (if (self.engine.use_mtp) self.engine.mtp_draft_n else 0),
+        }, captureKvSaltSnapshot(self.engine));
     }
 
     fn handleTokenize(self: *Server, aa: std.mem.Allocator, stream: std.net.Stream, body: []const u8) !void {
@@ -383,17 +625,26 @@ pub const Server = struct {
         }
 
         const stops = [_]i32{ self.tok.eos_id, self.tok.im_end_id };
-        var gen_ids = std.ArrayList(i32).init(aa);
+        var gen_ids = std.ArrayList(i32).init(self.allocator);
+        defer gen_ids.deinit();
 
-        self.mu.lock();
-        const st = self.engine.generate(prompt_ids, salt, sp, &stops, null, null, &gen_ids) catch |err| {
-            self.mu.unlock();
+        self.reg.incInflight();
+        defer self.reg.decInflight();
+
+        var breq = BatchRequest{
+            .prompt_ids = prompt_ids,
+            .salt = salt,
+            .sp = sp,
+            .stops = &stops,
+            .endpoint = .completion,
+            .out_tokens = &gen_ids,
+        };
+        const st = self.runRequestBlocking(&breq) catch |err| {
             const status = if (err == error.ContextLengthExceeded) "400 Bad Request" else "500 Internal Server Error";
             const em = try std.fmt.allocPrint(aa, "{{\"error\":\"generation failed: {}\",\"max_context_tokens\":{d}}}", .{ err, self.engine.maxContextTokens() });
             try sendJson(stream, status, em);
             return;
         };
-        self.mu.unlock();
 
         // Strip trailing stop token from emitted text
         var emit_len = gen_ids.items.len;
@@ -440,7 +691,9 @@ pub const Server = struct {
         const sp = extractSampling(obj);
         const do_stream = if (obj.get("stream")) |v| (if (v == .bool) v.bool else false) else false;
         const enable_thinking = if (obj.get("enable_thinking")) |v| (if (v == .bool) v.bool else true) else true;
-        const reasoning_effort = if (obj.get("reasoning_effort")) |v| (if (v == .string) v.string else "medium") else "medium";
+        const default_effort: []const u8 = if (self.engine.cfg.is_qwen4) "high" else "medium";
+        const reasoning_effort = if (obj.get("reasoning_effort")) |v| (if (v == .string) v.string else default_effort) else default_effort;
+        const thinking_active = enable_thinking and !std.mem.eql(u8, reasoning_effort, "off");
 
         var msgs = std.ArrayList(chat_template.ChatMessage).init(aa);
         if (obj.get("messages")) |mv| {
@@ -490,82 +743,128 @@ pub const Server = struct {
             .reasoning_effort = reasoning_effort,
             .tools_raw_json = if (tools_raw.items.len > 0) tools_raw.items else null,
             .add_generation_prompt = true,
+            .is_qwen4 = self.engine.cfg.is_qwen4,
         });
         const prompt_ids = try self.tok.encode(aa, rendered, true);
         const stops = [_]i32{ self.tok.eos_id, self.tok.im_end_id };
-        var gen_ids = std.ArrayList(i32).init(aa);
+        var gen_ids = std.ArrayList(i32).init(self.allocator);
+        defer gen_ids.deinit();
 
         if (do_stream) {
             try stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
 
-            const StreamCtx = struct {
-                aa: std.mem.Allocator,
-                stream: std.net.Stream,
-                tok: *const tokenizer.Tokenizer,
-                model_name: []const u8,
-                in_think: bool,
-                piece_buf: std.ArrayList(u8),
-                ev_buf: std.ArrayList(u8),
-            };
-            var sctx = StreamCtx{
-                .aa = aa,
-                .stream = stream,
-                .tok = self.tok,
-                .model_name = self.model_name,
-                .in_think = enable_thinking,
-                .piece_buf = std.ArrayList(u8).init(aa),
-                .ev_buf = std.ArrayList(u8).init(aa),
-            };
+            var stream_q = std.ArrayList(i32).init(self.allocator);
+            defer stream_q.deinit();
+            var piece_buf = std.ArrayList(u8).init(aa);
+            var ev_buf = std.ArrayList(u8).init(aa);
+            var in_think = thinking_active;
 
-            const cb = struct {
-                fn onTok(raw: ?*anyopaque, tid: i32) bool {
-                    const sc: *StreamCtx = @ptrCast(@alignCast(raw.?));
-                    if (tid == sc.tok.eos_id or tid == sc.tok.im_end_id) return true;
-                    if (tid == sc.tok.think_end_id) {
-                        sc.in_think = false;
-                        return true;
-                    }
-                    sc.piece_buf.clearRetainingCapacity();
-                    sc.tok.decodeOneInto(tid, &sc.piece_buf) catch return false;
-                    if (sc.piece_buf.items.len == 0) return true;
+            self.reg.incInflight();
+            defer self.reg.decInflight();
 
-                    sc.ev_buf.clearRetainingCapacity();
-                    const ew = sc.ev_buf.writer();
-                    const field = if (sc.in_think) "reasoning_content" else "content";
-                    ew.print("data: {{\"id\":\"chatcmpl-orlm\",\"object\":\"chat.completion.chunk\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":", .{ sc.model_name, field }) catch return false;
-                    std.json.stringify(sc.piece_buf.items, .{}, ew) catch return false;
-                    ew.writeAll("},\"finish_reason\":null}]}\n\n") catch return false;
-                    sc.stream.writeAll(sc.ev_buf.items) catch return false;
-                    return true;
+            var breq = BatchRequest{
+                .prompt_ids = prompt_ids,
+                .salt = salt,
+                .sp = sp,
+                .stops = &stops,
+                .endpoint = .chat,
+                .out_tokens = &gen_ids,
+                .stream_q = &stream_q,
+            };
+            try self.submitRequest(&breq);
+
+            var sent_idx: usize = 0;
+            var write_failed = false;
+            var drain_buf = std.ArrayList(i32).init(aa);
+            while (true) {
+                drain_buf.clearRetainingCapacity();
+                breq.mu.lock();
+                while (sent_idx >= stream_q.items.len and !breq.done) {
+                    breq.cond.wait(&breq.mu);
                 }
-            }.onTok;
+                if (sent_idx < stream_q.items.len) {
+                    drain_buf.appendSlice(stream_q.items[sent_idx..]) catch {};
+                    sent_idx = stream_q.items.len;
+                }
+                const is_done = breq.done;
+                breq.mu.unlock();
 
-            self.mu.lock();
-            const st = self.engine.generate(prompt_ids, salt, sp, &stops, @ptrCast(&sctx), cb, &gen_ids) catch {
-                self.mu.unlock();
-                try stream.writeAll("data: [DONE]\n\n");
+                if (!write_failed) {
+                    for (drain_buf.items) |tid| {
+                        if (tid == self.tok.eos_id or tid == self.tok.im_end_id) continue;
+                        if (tid == self.tok.think_end_id) {
+                            in_think = false;
+                            continue;
+                        }
+                        piece_buf.clearRetainingCapacity();
+                        self.tok.decodeOneInto(tid, &piece_buf) catch {
+                            write_failed = true;
+                            break;
+                        };
+                        if (piece_buf.items.len == 0) continue;
+
+                        ev_buf.clearRetainingCapacity();
+                        const ew = ev_buf.writer();
+                        const field = if (in_think) "reasoning_content" else "content";
+                        ew.print("data: {{\"id\":\"chatcmpl-orlm\",\"object\":\"chat.completion.chunk\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{\"{s}\":", .{ self.model_name, field }) catch {
+                            write_failed = true;
+                            break;
+                        };
+                        std.json.stringify(piece_buf.items, .{}, ew) catch {
+                            write_failed = true;
+                            break;
+                        };
+                        ew.writeAll("},\"finish_reason\":null}]}\n\n") catch {
+                            write_failed = true;
+                            break;
+                        };
+                        stream.writeAll(ev_buf.items) catch {
+                            write_failed = true;
+                            break;
+                        };
+                    }
+                    if (write_failed) {
+                        breq.mu.lock();
+                        breq.cancelled = true;
+                        breq.mu.unlock();
+                    }
+                }
+                if (is_done) break;
+            }
+
+            if (breq.err != null) {
+                stream.writeAll("data: [DONE]\n\n") catch {};
                 return;
-            };
-            self.mu.unlock();
-
-            const final_chunk = try std.fmt.allocPrint(aa,
-                "data: {{\"id\":\"chatcmpl-orlm\",\"object\":\"chat.completion.chunk\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n",
-                .{ self.model_name, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.cached_tokens },
-            );
-            try stream.writeAll(final_chunk);
+            }
+            if (!write_failed) {
+                const st = breq.stats;
+                const final_chunk = try std.fmt.allocPrint(aa,
+                    "data: {{\"id\":\"chatcmpl-orlm\",\"object\":\"chat.completion.chunk\",\"model\":\"{s}\",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n",
+                    .{ self.model_name, st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.cached_tokens },
+                );
+                try stream.writeAll(final_chunk);
+            }
             return;
         }
 
         // Non-streaming JSON response
-        self.mu.lock();
-        const st = self.engine.generate(prompt_ids, salt, sp, &stops, null, null, &gen_ids) catch |err| {
-            self.mu.unlock();
+        self.reg.incInflight();
+        defer self.reg.decInflight();
+
+        var breq = BatchRequest{
+            .prompt_ids = prompt_ids,
+            .salt = salt,
+            .sp = sp,
+            .stops = &stops,
+            .endpoint = .chat,
+            .out_tokens = &gen_ids,
+        };
+        const st = self.runRequestBlocking(&breq) catch |err| {
             const status = if (err == error.ContextLengthExceeded) "400 Bad Request" else "500 Internal Server Error";
             const em = try std.fmt.allocPrint(aa, "{{\"error\":\"generation failed: {}\",\"max_context_tokens\":{d}}}", .{ err, self.engine.maxContextTokens() });
             try sendJson(stream, status, em);
             return;
         };
-        self.mu.unlock();
 
         var emit_len = gen_ids.items.len;
         if (emit_len > 0 and (gen_ids.items[emit_len - 1] == self.tok.eos_id or gen_ids.items[emit_len - 1] == self.tok.im_end_id)) {
@@ -576,7 +875,7 @@ pub const Server = struct {
         // Split reasoning vs final content on </think>
         var reasoning_str: []const u8 = "";
         var content_str: []const u8 = full_text;
-        if (enable_thinking) {
+        if (thinking_active) {
             if (std.mem.indexOf(u8, full_text, "</think>")) |idx| {
                 reasoning_str = std.mem.trim(u8, full_text[0..idx], " \t\r\n");
                 content_str = std.mem.trim(u8, full_text[idx + "</think>".len ..], " \t\r\n");
@@ -597,11 +896,11 @@ pub const Server = struct {
             try std.json.stringify(reasoning_str, .{}, w);
         }
         try w.print(
-            "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"cache_n\":{d},\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"evict_restore_ms\":{d:.2},\"salt_evicted_other\":{},\"salt_restored_from_host\":{},\"salt_restored_from_disk\":{},\"draft_n\":{d},\"draft_n_accepted\":{d}}}}}",
+            "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"cache_n\":{d},\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"evict_restore_ms\":{d:.2},\"salt_evicted_other\":{},\"salt_restored_from_host\":{},\"salt_restored_from_disk\":{},\"draft_n\":{d},\"draft_n_accepted\":{d},\"avg_draft_len\":{d:.2}}}}}",
             .{
                 st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.cached_tokens,
                 st.prefill_tokens, st.cached_tokens, st.prefill_ms, pre_tps, st.generated_tokens, st.decode_ms, dec_tps,
-                st.evict_restore_ms, st.salt_evicted_other, st.salt_restored_from_host, st.salt_restored_from_disk, st.draft_total, st.draft_accepted,
+                st.evict_restore_ms, st.salt_evicted_other, st.salt_restored_from_host, st.salt_restored_from_disk, st.draft_total, st.draft_accepted, st.avg_mtp_draft,
             },
         );
         try sendJson(stream, "200 OK", out.items);
@@ -650,19 +949,30 @@ pub const Server = struct {
                 else => {},
             }
         }
-        const rendered = try chat_template.applyChatTemplate(aa, msgs.items, .{});
+        const rendered = try chat_template.applyChatTemplate(aa, msgs.items, .{
+            .is_qwen4 = self.engine.cfg.is_qwen4,
+        });
         const prompt_ids = try self.tok.encode(aa, rendered, true);
         const stops = [_]i32{ self.tok.eos_id, self.tok.im_end_id };
-        var gen_ids = std.ArrayList(i32).init(aa);
+        var gen_ids = std.ArrayList(i32).init(self.allocator);
+        defer gen_ids.deinit();
 
-        self.mu.lock();
-        const st = self.engine.generate(prompt_ids, salt, sp, &stops, null, null, &gen_ids) catch |err| {
-            self.mu.unlock();
+        self.reg.incInflight();
+        defer self.reg.decInflight();
+
+        var breq = BatchRequest{
+            .prompt_ids = prompt_ids,
+            .salt = salt,
+            .sp = sp,
+            .stops = &stops,
+            .endpoint = .responses,
+            .out_tokens = &gen_ids,
+        };
+        const st = self.runRequestBlocking(&breq) catch |err| {
             const em = try std.fmt.allocPrint(aa, "{{\"error\":\"{}\"}}", .{err});
             try sendJson(stream, "500 Internal Server Error", em);
             return;
         };
-        self.mu.unlock();
 
         var emit_len = gen_ids.items.len;
         if (emit_len > 0 and (gen_ids.items[emit_len - 1] == self.tok.eos_id or gen_ids.items[emit_len - 1] == self.tok.im_end_id)) emit_len -= 1;
