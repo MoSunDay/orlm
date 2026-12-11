@@ -1,4 +1,6 @@
 pub const arena = @import("arena.zig");
+pub const session = @import("session.zig");
+pub const transcript = @import("transcript.zig");
 pub const types = @import("types.zig");
 pub const host_tier = @import("host_tier.zig");
 pub const disk_tier = @import("disk_tier.zig");
@@ -6,19 +8,31 @@ pub const manager = @import("manager.zig");
 
 pub const Span = arena.Span;
 pub const PinnedHostArena = arena.PinnedHostArena;
-pub const ContextLocation = types.ContextLocation;
+pub const ContextLocation = session.ContextLocation;
+pub const SaltContext = session.SaltContext;
+pub const SaltStats = session.SaltStats;
+pub const SessionMessage = session.SessionMessage;
+pub const ModelSwitchEvent = session.ModelSwitchEvent;
+pub const SaltSession = session.SaltSession;
+pub const SharedSaltStore = session.SharedSaltStore;
+pub const DeleteStatus = session.DeleteStatus;
 pub const StageCacheHandle = types.StageCacheHandle;
-pub const SaltContext = types.SaltContext;
-pub const SaltStats = types.SaltStats;
 pub const MAX_RS_SLOTS = types.MAX_RS_SLOTS;
 pub const SaltContextManager = types.SaltContextManager;
 
+pub const initStore = session.initStore;
+pub const deinitStore = session.deinitStore;
+pub const recordSessionTurn = transcript.recordSessionTurn;
+pub const buildContinuedMessages = transcript.buildContinuedMessages;
+pub const getSessionLastModel = session.getSessionLastModel;
+pub const deleteSession = session.deleteSession;
+
 pub const init = manager.init;
+pub const attachToStore = manager.attachToStore;
 pub const deinit = manager.deinit;
+pub const evictAllGpuContexts = manager.evictAllGpuContexts;
 pub const evictToHost = host_tier.evictToHost;
 pub const saveRecurrentCheckpoint = host_tier.saveRecurrentCheckpoint;
-pub const restoreToGpu = host_tier.restoreToGpu;
-pub const restoreFromDisk = disk_tier.restoreFromDisk;
 pub const releaseGpuResources = types.releaseGpuResources;
 pub const acquireForRequest = manager.acquireForRequest;
 pub const acquireForBatch = manager.acquireForBatch;

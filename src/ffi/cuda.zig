@@ -113,6 +113,19 @@ pub fn dmaH2DAsync(ctx: *CudaCtx, dst_dev: *anyopaque, src_pinned: *const anyopa
     try check(c.orlm_cuda_dma_h2d_async(ctx, dst_dev, src_pinned, bytes));
 }
 
+pub fn h2dStaged(
+    ctx: *CudaCtx,
+    dst_dev: *anyopaque,
+    src_host: *const anyopaque,
+    bytes: usize,
+    pinned0: *anyopaque,
+    pinned1: *anyopaque,
+    chunk_bytes: usize,
+) CudaError!void {
+    c.orlm_cuda_bind_thread(ctx);
+    try check(c.orlm_cuda_h2d_staged(ctx, dst_dev, src_host, bytes, pinned0, pinned1, chunk_bytes));
+}
+
 pub fn dmaWaitCompute(ctx: *CudaCtx) CudaError!void {
     c.orlm_cuda_bind_thread(ctx);
     try check(c.orlm_cuda_dma_wait_compute(ctx));

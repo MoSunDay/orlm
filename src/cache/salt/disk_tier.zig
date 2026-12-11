@@ -4,26 +4,22 @@ const kv_pool = @import("../kv_pool.zig");
 const qsa_pool = @import("../qsa_pool.zig");
 const recurrent_slot = @import("../recurrent_slot.zig");
 const arena = @import("arena.zig");
+const session = @import("session.zig");
 const types = @import("types.zig");
 const host_tier = @import("host_tier.zig");
 
-pub fn deleteDiskFile(mgr: *types.SaltContextManager, ctx: *types.SaltContext) void {
-    if (ctx.disk_path) |p| {
-        std.fs.cwd().deleteFile(p) catch {};
-        mgr.allocator.free(p);
-        ctx.disk_path = null;
-    }
-    mgr.disk_used_bytes -|= ctx.disk_bytes;
-    ctx.disk_bytes = 0;
-    ctx.disk_host_size = 0;
-    ctx.disk_ckpt_size = 0;
+pub fn deleteDiskFileLocked(store: *session.SharedSaltStore, ctx: *types.SaltContext) void {
+    session.deleteContextDiskFileLocked(store, ctx);
 }
 
-fn makeSpillPath(mgr: *types.SaltContextManager, salt: []const u8) ![]u8 {
-    const h = std.hash.Wyhash.hash(0, salt);
-    const seq = mgr.next_file_seq;
-    mgr.next_file_seq += 1;
-    return std.fmt.allocPrint(mgr.allocator, "{s}/ctx_{x:0>16}_{d}.orlmctx", .{ mgr.spill_dir, h, seq });
+fn makeSpillPathLocked(store: *session.SharedSaltStore, model_id: []const u8, salt: []const u8) ![]u8 {
+    var h = std.hash.Wyhash.init(0);
+    h.update(model_id);
+    h.update(&.{0});
+    h.update(salt);
+    const seq = store.next_file_seq;
+    store.next_file_seq += 1;
+    return std.fmt.allocPrint(store.allocator, "{s}/ctx_{x:0>16}_{d}.orlmctx", .{ store.spill_dir, h.final(), seq });
 }
 
 fn writeAllFile(file: std.fs.File, data: []const u8) !void {
@@ -45,23 +41,28 @@ fn preadAllFile(file: std.fs.File, dst: []u8, file_offset: u64) !void {
     }
 }
 
-pub fn spillOldestHostContextToDisk(mgr: *types.SaltContextManager, exclude: *types.SaltContext) !bool {
+/// Global cross-model LRU spill: spills the oldest `.host_evicted` context across ALL models to NVMe disk!
+/// Caller must hold `store.mu`.
+pub fn spillOldestHostContextToDiskLocked(store: *session.SharedSaltStore, exclude: *types.SaltContext) !bool {
     var oldest: ?*types.SaltContext = null;
     var oldest_tick: u64 = std.math.maxInt(u64);
-    var it = mgr.contexts.valueIterator();
-    while (it.next()) |cp| {
-        const c = cp.*;
-        if (c == exclude or c.location != .host_evicted) continue;
-        if (c.last_access_tick < oldest_tick) {
-            oldest_tick = c.last_access_tick;
-            oldest = c;
+    var sit = store.sessions.valueIterator();
+    while (sit.next()) |sp| {
+        var cit = sp.*.model_ctxs.valueIterator();
+        while (cit.next()) |cp| {
+            const c = cp.*;
+            if (c == exclude or c.location != .host_evicted) continue;
+            if (c.last_access_tick < oldest_tick) {
+                oldest_tick = c.last_access_tick;
+                oldest = c;
+            }
         }
     }
     const victim = oldest orelse return false;
 
     const t0 = std.time.microTimestamp();
-    const path = try makeSpillPath(mgr, victim.salt);
-    errdefer mgr.allocator.free(path);
+    const path = try makeSpillPathLocked(store, victim.model_id, victim.salt);
+    errdefer store.allocator.free(path);
 
     var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
     errdefer {
@@ -70,21 +71,21 @@ pub fn spillOldestHostContextToDisk(mgr: *types.SaltContextManager, exclude: *ty
     }
 
     const live_sz = if (victim.host_live_bytes > 0) victim.host_live_bytes else victim.host_span.size;
-    const host_ptr = arena.slicePtr(&mgr.host_arena, victim.host_span);
+    const host_ptr = arena.slicePtr(&store.host_arena, victim.host_span);
     try writeAllFile(file, host_ptr[0..live_sz]);
 
     const ckpt_sz = victim.ckpt_span.size;
     if (ckpt_sz > 0) {
-        const ckpt_ptr = arena.slicePtr(&mgr.host_arena, victim.ckpt_span);
+        const ckpt_ptr = arena.slicePtr(&store.host_arena, victim.ckpt_span);
         try writeAllFile(file, ckpt_ptr[0..ckpt_sz]);
     }
     file.close();
 
-    arena.free(&mgr.host_arena, victim.host_span);
+    arena.free(&store.host_arena, victim.host_span);
     victim.host_span = .{ .offset = 0, .size = 0 };
     victim.host_live_bytes = 0;
     if (victim.ckpt_span.size > 0) {
-        arena.free(&mgr.host_arena, victim.ckpt_span);
+        arena.free(&store.host_arena, victim.ckpt_span);
         victim.ckpt_span = .{ .offset = 0, .size = 0 };
     }
 
@@ -94,12 +95,12 @@ pub fn spillOldestHostContextToDisk(mgr: *types.SaltContextManager, exclude: *ty
     victim.disk_bytes = live_sz + ckpt_sz;
     victim.location = .disk_evicted;
     victim.disk_evict_count += 1;
-    mgr.disk_used_bytes += victim.disk_bytes;
+    store.disk_used_bytes += victim.disk_bytes;
 
     const dt_us: u64 = @intCast(@max(0, std.time.microTimestamp() - t0));
-    mgr.stats.total_disk_spills += 1;
-    mgr.stats.total_disk_spill_bytes += victim.disk_bytes;
-    mgr.stats.total_disk_spill_us += dt_us;
+    store.stats.total_disk_spills += 1;
+    store.stats.total_disk_spill_bytes += victim.disk_bytes;
+    store.stats.total_disk_spill_us += dt_us;
     return true;
 }
 
@@ -156,21 +157,23 @@ fn streamRawDisk2Gpu(cuda_ctx: *cuda.CudaCtx, dst_dev: [*]u8, bytes: usize, bptr
     }
 }
 
-fn allocBounceSpan(mgr: *types.SaltContextManager, ctx: *types.SaltContext, rs_bytes: usize) !?arena.Span {
-    const bounce_want = @min(mgr.host_arena.capacity, @max(rs_bytes, 64 * 1024 * 1024));
-    var span = arena.alloc(&mgr.host_arena, bounce_want);
+fn allocBounceSpanLocked(store: *session.SharedSaltStore, ctx: *types.SaltContext, rs_bytes: usize) !?arena.Span {
+    const bounce_want = @min(store.host_arena.capacity, @max(rs_bytes, 64 * 1024 * 1024));
+    var span = arena.alloc(&store.host_arena, bounce_want);
     while (span == null) {
-        if (!(try spillOldestHostContextToDisk(mgr, ctx))) break;
-        span = arena.alloc(&mgr.host_arena, bounce_want);
+        if (!(try spillOldestHostContextToDiskLocked(store, ctx))) break;
+        span = arena.alloc(&store.host_arena, bounce_want);
     }
     if (span == null) {
-        span = arena.alloc(&mgr.host_arena, @min(mgr.host_arena.capacity, 16 * 1024 * 1024));
+        span = arena.alloc(&store.host_arena, @min(store.host_arena.capacity, 16 * 1024 * 1024));
     }
     return span;
 }
 
-pub fn evictGpuDirectToDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext) !void {
+/// Caller must hold `mgr.store.mu`.
+pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext) !void {
     const slot_idx = ctx.rs_slot_idx orelse return;
+    const store = mgr.store;
     const t0 = std.time.microTimestamp();
 
     const n_pages = ctx.main_pages.items.len;
@@ -182,11 +185,11 @@ pub fn evictGpuDirectToDisk(mgr: *types.SaltContextManager, ctx: *types.SaltCont
     const qsa_bytes = types.totalQsaBytes(mgr, n_blocks, has_mtp);
     const live_bytes = rs_bytes + main_bytes + mtp_bytes + qsa_bytes;
 
-    const bounce_span = try allocBounceSpan(mgr, ctx, rs_bytes);
+    const bounce_span = try allocBounceSpanLocked(store, ctx, rs_bytes);
     if (bounce_span == null) {
         types.releaseGpuResources(mgr, ctx);
         if (ctx.ckpt_span.size > 0) {
-            arena.free(&mgr.host_arena, ctx.ckpt_span);
+            arena.free(&store.host_arena, ctx.ckpt_span);
             ctx.ckpt_span = .{ .offset = 0, .size = 0 };
             ctx.ckpt_token_len = 0;
         }
@@ -194,12 +197,12 @@ pub fn evictGpuDirectToDisk(mgr: *types.SaltContextManager, ctx: *types.SaltCont
         ctx.location = .empty;
         return;
     }
-    defer arena.free(&mgr.host_arena, bounce_span.?);
-    const bptr = arena.slicePtr(&mgr.host_arena, bounce_span.?);
+    defer arena.free(&store.host_arena, bounce_span.?);
+    const bptr = arena.slicePtr(&store.host_arena, bounce_span.?);
     const bcap = bounce_span.?.size;
 
-    const path = try makeSpillPath(mgr, ctx.salt);
-    errdefer mgr.allocator.free(path);
+    const path = try makeSpillPathLocked(store, ctx.model_id, ctx.salt);
+    errdefer store.allocator.free(path);
     var file = try std.fs.cwd().createFile(path, .{ .truncate = true });
     errdefer {
         file.close();
@@ -238,15 +241,16 @@ pub fn evictGpuDirectToDisk(mgr: *types.SaltContextManager, ctx: *types.SaltCont
 
     const ckpt_sz = ctx.ckpt_span.size;
     if (ckpt_sz > 0) {
-        const ckpt_ptr = arena.slicePtr(&mgr.host_arena, ctx.ckpt_span);
+        const ckpt_ptr = arena.slicePtr(&store.host_arena, ctx.ckpt_span);
         try writeAllFile(file, ckpt_ptr[0..ckpt_sz]);
-        arena.free(&mgr.host_arena, ctx.ckpt_span);
+        arena.free(&store.host_arena, ctx.ckpt_span);
         ctx.ckpt_span = .{ .offset = 0, .size = 0 };
     }
     file.close();
 
     types.releaseGpuResources(mgr, ctx);
 
+    ctx.layout_hash = mgr.layout_hash;
     ctx.host_num_pages = n_pages;
     ctx.host_num_qsa_blocks = n_blocks;
     ctx.host_has_mtp = has_mtp;
@@ -257,28 +261,31 @@ pub fn evictGpuDirectToDisk(mgr: *types.SaltContextManager, ctx: *types.SaltCont
     ctx.location = .disk_evicted;
     ctx.evict_count += 1;
     ctx.disk_evict_count += 1;
-    mgr.disk_used_bytes += ctx.disk_bytes;
+    store.disk_used_bytes += ctx.disk_bytes;
 
     const dt_us: u64 = @intCast(@max(0, std.time.microTimestamp() - t0));
-    mgr.stats.total_evictions += 1;
-    mgr.stats.total_evict_bytes += live_bytes;
-    mgr.stats.total_evict_us += dt_us;
-    mgr.stats.total_disk_spills += 1;
-    mgr.stats.total_disk_spill_bytes += ctx.disk_bytes;
-    mgr.stats.total_disk_spill_us += dt_us;
+    store.stats.total_evictions += 1;
+    store.stats.total_evict_bytes += live_bytes;
+    store.stats.total_evict_us += dt_us;
+    store.stats.total_disk_spills += 1;
+    store.stats.total_disk_spill_bytes += ctx.disk_bytes;
+    store.stats.total_disk_spill_us += dt_us;
 }
 
-pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, prompt_tokens: []const i32) !void {
+/// Caller must hold `mgr.store.mu`.
+pub fn restoreFromDiskLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext, prompt_tokens: []const i32) !void {
     if (ctx.location != .disk_evicted) return;
+    const store = mgr.store;
 
-    const exact_match = (ctx.tokens.items.len > 0 and prompt_tokens.len > ctx.tokens.items.len and
+    const layout_ok = (ctx.layout_hash == 0 or ctx.layout_hash == mgr.layout_hash);
+    const exact_match = layout_ok and (ctx.tokens.items.len > 0 and prompt_tokens.len > ctx.tokens.items.len and
         std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]));
-    const ckpt_match = (!exact_match and ctx.ckpt_token_len > 0 and ctx.disk_ckpt_size > 0 and
+    const ckpt_match = layout_ok and (!exact_match and ctx.ckpt_token_len > 0 and ctx.disk_ckpt_size > 0 and
         prompt_tokens.len > ctx.ckpt_token_len and ctx.tokens.items.len >= ctx.ckpt_token_len and
         std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]));
 
     if (!exact_match and !ckpt_match) {
-        deleteDiskFile(mgr, ctx);
+        deleteDiskFileLocked(store, ctx);
         ctx.ckpt_token_len = 0;
         ctx.tokens.clearRetainingCapacity();
         const slot_idx = try types.allocRsSlot(mgr);
@@ -286,6 +293,7 @@ pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, 
         try types.resetSlotRsZero(mgr, slot_idx);
         ctx.rs_slot_idx = slot_idx;
         ctx.mtp_valid = (slot_idx == 0);
+        ctx.layout_hash = mgr.layout_hash;
         ctx.location = .gpu_resident;
         return;
     }
@@ -296,7 +304,7 @@ pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, 
     const n_blocks = @min(ctx.host_num_qsa_blocks, n_pages * (cuda.KV_BLOCK_SIZE / 4));
 
     while (kv_pool.freeCount(mgr.main_kv) < n_pages) {
-        if (!(try host_tier.evictLruUnpinned(mgr, ctx.salt))) return error.OutOfKvPages;
+        if (!(try host_tier.evictLruUnpinnedLocked(mgr, ctx.salt))) return error.OutOfKvPages;
     }
     const slot_idx = try types.allocRsSlot(mgr);
     errdefer types.freeRsSlot(mgr, slot_idx);
@@ -307,9 +315,9 @@ pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, 
     defer file.close();
 
     const rs_bytes = types.totalRsBytes(mgr);
-    const bspan = (try allocBounceSpan(mgr, ctx, rs_bytes)) orelse return error.OutOfMemory;
-    defer arena.free(&mgr.host_arena, bspan);
-    const bptr = arena.slicePtr(&mgr.host_arena, bspan);
+    const bspan = (try allocBounceSpanLocked(store, ctx, rs_bytes)) orelse return error.OutOfMemory;
+    defer arena.free(&store.host_arena, bspan);
+    const bptr = arena.slicePtr(&store.host_arena, bspan);
     const bcap = bspan.size;
 
     try types.allocRestoredPages(mgr, ctx, n_pages, restore_mtp);
@@ -369,7 +377,7 @@ pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, 
     if (ckpt_match) {
         ctx.tokens.shrinkRetainingCapacity(ctx.ckpt_token_len);
     }
-    deleteDiskFile(mgr, ctx);
+    deleteDiskFileLocked(store, ctx);
     ctx.ckpt_token_len = 0;
     ctx.rs_slot_idx = slot_idx;
     ctx.mtp_valid = restore_mtp;
@@ -378,10 +386,10 @@ pub fn restoreFromDisk(mgr: *types.SaltContextManager, ctx: *types.SaltContext, 
     ctx.disk_restore_count += 1;
 
     const dt_us: u64 = @intCast(@max(0, std.time.microTimestamp() - t0));
-    mgr.stats.total_restores += 1;
-    mgr.stats.total_restore_bytes += total_bytes;
-    mgr.stats.total_restore_us += dt_us;
-    mgr.stats.total_disk_restores += 1;
-    mgr.stats.total_disk_restore_bytes += total_bytes;
-    mgr.stats.total_disk_restore_us += dt_us;
+    store.stats.total_restores += 1;
+    store.stats.total_restore_bytes += total_bytes;
+    store.stats.total_restore_us += dt_us;
+    store.stats.total_disk_restores += 1;
+    store.stats.total_disk_restore_bytes += total_bytes;
+    store.stats.total_disk_restore_us += dt_us;
 }

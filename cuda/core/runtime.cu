@@ -2,6 +2,7 @@
 #include "orlm_cuda_internal.cuh"
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 extern "C" {
 
@@ -208,6 +209,44 @@ int orlm_cuda_dma_d2h_async(orlm_cuda_ctx_t* ctx, void* dst_pinned, const void* 
 int orlm_cuda_dma_h2d_async(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_pinned, size_t bytes) {
     if (bytes == 0) return 0;
     return cudaMemcpyAsync(dst_dev, src_pinned, bytes, cudaMemcpyHostToDevice, ctx->dma_stream) == cudaSuccess ? 0 : -1;
+}
+
+int orlm_cuda_h2d_staged(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_host, size_t bytes,
+                         void* pinned0, void* pinned1, size_t chunk_bytes) {
+    if (bytes == 0) return 0;
+    if (!pinned0 || !pinned1 || chunk_bytes == 0) return -1;
+    if (cudaSetDevice(ctx->device_id) != cudaSuccess) return -1;
+    cudaEvent_t ev[2] = { nullptr, nullptr };
+    if (cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming) != cudaSuccess) return -1;
+    if (cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming) != cudaSuccess) {
+        cudaEventDestroy(ev[0]);
+        return -1;
+    }
+    void* bufs[2] = { pinned0, pinned1 };
+    bool in_flight[2] = { false, false };
+    const uint8_t* src = (const uint8_t*)src_host;
+    uint8_t* dst = (uint8_t*)dst_dev;
+    int slot = 0;
+    int rc = 0;
+    for (size_t off = 0; off < bytes; off += chunk_bytes) {
+        size_t len = bytes - off;
+        if (len > chunk_bytes) len = chunk_bytes;
+        if (in_flight[slot]) {
+            if (cudaEventSynchronize(ev[slot]) != cudaSuccess) { rc = -1; break; }
+        }
+        memcpy(bufs[slot], src + off, len);
+        if (cudaMemcpyAsync(dst + off, bufs[slot], len, cudaMemcpyHostToDevice, ctx->dma_stream) != cudaSuccess) {
+            rc = -1;
+            break;
+        }
+        if (cudaEventRecord(ev[slot], ctx->dma_stream) != cudaSuccess) { rc = -1; break; }
+        in_flight[slot] = true;
+        slot ^= 1;
+    }
+    if ((in_flight[0] || in_flight[1]) && cudaStreamSynchronize(ctx->dma_stream) != cudaSuccess) rc = -1;
+    cudaEventDestroy(ev[0]);
+    cudaEventDestroy(ev[1]);
+    return rc;
 }
 
 int orlm_cuda_dma_wait_compute(orlm_cuda_ctx_t* ctx) {

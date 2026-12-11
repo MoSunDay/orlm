@@ -289,6 +289,8 @@ pub const Engine = struct {
 
     // Salt Context Manager (manages 1..N stages seamlessly!)
     salt_mgr: salt_cache.SaltContextManager,
+    owns_cuda_ctxs: bool = true,
+    owns_ple_shards: bool = true,
 
     h_logits: []f32,
     use_mtp: bool,
@@ -332,6 +334,10 @@ pub const InitOptions = struct {
     max_batch: usize = 4, // 1..MAX_BATCH concurrent continuous-batching slots!
     fp8_lm_head: bool = true,
     fp8_dense: bool = false,
+    shared_salt_store: ?*salt_cache.SharedSaltStore = null,
+    model_id: ?[]const u8 = null,
+    owns_cuda_ctxs: bool = true,
+    owns_ple_shards: bool = true,
 };
 
 pub const StageRange = struct {

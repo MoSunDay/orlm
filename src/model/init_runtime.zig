@@ -347,6 +347,8 @@ pub fn finishInit(
         .layers = layers,
         .mtp = mtp,
         .salt_mgr = undefined,
+        .owns_cuda_ctxs = opts.owns_cuda_ctxs,
+        .owns_ple_shards = opts.owns_ple_shards,
         .h_logits = h_logits,
         .use_mtp = mtp.present,
         .mtp_draft_n = clamped_draft,
@@ -366,16 +368,30 @@ pub fn finishInit(
         };
     }
     const last_st = &self.stages[self.stages.len - 1];
-    const host_ram_bytes = opts.host_ram_gb * 1024 * 1024 * 1024;
-    self.salt_mgr = try salt_cache.init(
-        allocator,
-        handles[0..n_stages],
-        if (last_st.mtp_kv != null) &last_st.mtp_kv.? else null,
-        if (last_st.mtp_qsa_k_comp != null) &last_st.mtp_qsa_k_comp.? else null,
-        host_ram_bytes,
-        opts.max_contexts,
-        opts.spill_dir,
-    );
+    const model_id_eff = opts.model_id orelse cfg.name;
+    if (opts.shared_salt_store) |shared_store| {
+        self.salt_mgr = try salt_cache.attachToStore(
+            allocator,
+            shared_store,
+            false,
+            model_id_eff,
+            handles[0..n_stages],
+            if (last_st.mtp_kv != null) &last_st.mtp_kv.? else null,
+            if (last_st.mtp_qsa_k_comp != null) &last_st.mtp_qsa_k_comp.? else null,
+        );
+    } else {
+        const host_ram_bytes = opts.host_ram_gb * 1024 * 1024 * 1024;
+        self.salt_mgr = try salt_cache.init(
+            allocator,
+            model_id_eff,
+            handles[0..n_stages],
+            if (last_st.mtp_kv != null) &last_st.mtp_kv.? else null,
+            if (last_st.mtp_qsa_k_comp != null) &last_st.mtp_qsa_k_comp.? else null,
+            host_ram_bytes,
+            opts.max_contexts,
+            opts.spill_dir,
+        );
+    }
 
     std.debug.print(
         "[ORLM] Ready ({s}, {s}, {d} GPU PP): FP8-KV={d} pages ({d} tok), host-RAM={d}GB, max-ctx={d}, max-batch={d}, MTP={} (draft={d}, adaptive={}), graph={}\n",
@@ -432,10 +448,12 @@ pub fn deinit(self: *types.Engine) void {
     cuda.hostFree(@ptrCast(self.h_mtp_embed_scratch.ptr));
     cuda.hostFree(@ptrCast(self.h_embed_scratch.ptr));
     self.allocator.free(self.h_logits);
-    if (self.ple.shards.len > 0) self.allocator.free(self.ple.shards);
+    if (self.owns_ple_shards and self.ple.shards.len > 0) self.allocator.free(self.ple.shards);
     self.allocator.free(self.layers);
     for (self.stages) |*st| {
         cuda.bindThread(st.cuda_ctx);
+        cuda.sync(st.cuda_ctx) catch {};
+        cuda.dmaSync(st.cuda_ctx) catch {};
         for (&st.trunk_graphs) |*by_m| {
             for (by_m) |*by_p| {
                 for (by_p) |*by_s| {
@@ -478,7 +496,9 @@ pub fn deinit(self: *types.Engine) void {
         recurrent_slot.deinit(&st.rs_slot);
         cuda.freeOn(st.device_id, @ptrCast(st.scratch_base));
         cuda.freeOn(st.device_id, @ptrCast(st.weights_dev));
-        cuda.destroy(st.cuda_ctx);
+        if (self.owns_cuda_ctxs) {
+            cuda.destroy(st.cuda_ctx);
+        }
     }
     self.allocator.free(self.stages);
     self.allocator.destroy(self);

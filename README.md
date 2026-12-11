@@ -32,40 +32,46 @@ Supports both **`Qwen/Qwen4-35B-A3B-FP8`** (1..4 GPU pipeline parallelism, Hyper
 6. **OpenCoder `cache_salt` 3-Tier Session Offload + Prometheus Observability (`src/cache/salt/`, `src/server/metrics.zig`, `scripts/orlm_patrol.py`)**
    - Automatic `GPU VRAM → Pinned Host RAM → NVMe Disk` spillover with Hybrid DeltaNet/PLE multi-turn checkpoints (**99.6%+ prefix reuse** even with `<think>` stripped).
    - Native lock-free Prometheus `text/plain; version=0.0.4` `/metrics` endpoint (`orlm_ttft_seconds` histogram, decode tok/s EMA, MTP acceptance/draft length, KV & `cache_salt` stats) and 6-gate automated HTTP patrol script (`scripts/orlm_patrol.py`).
+7. **Multi-Model System-RAM Residency, Fast Parallel DMA Swap & Cross-Model `salt_context` Sessions (`src/model/host_*.zig`, `src/model/fast_load.zig`, `src/cache/salt/session.zig`, `src/server/model_pool.zig`)**
+   - Repeatable `-m <spec>` (e.g. `-m q4=/opt/models/Qwen4-35B-A3B-FP8@gpus=0,1 -m q38=/opt/models/Qwen3.8-27B-FP8@gpus=0,1`) pre-bakes all quantization (`FP8 lm_head`, `INT4-G32` MTP head), F32 norm transforms, and 256-expert MoE stacking **once** into contiguous anonymous `mmap` (`MADV_HUGEPAGE`) Host-RAM slabs and drops raw file page cache via `posix_fadvise(POSIX_FADV_DONTNEED)` to prevent 2× RAM duplication.
+   - Persistent `GpuContextPool` + double-buffered pinned H2D streaming (`orlm_cuda_h2d_staged`, `2 × 32 MiB`/GPU) saturates PCIe bandwidth across all stages in parallel and relocates weight pointers in `< 0.1 ms` with zero CUDA context teardown.
+   - Automatic GPU-partition scheduler (`computeGpuPartitions`): models on disjoint GPUs stay co-resident and run in parallel; models sharing GPUs perform starvation-free drain + RAM→GPU fast swap while preserving all GPU-resident `salt_context` caches in a global `SharedSaltStore`.
+   - Unified cross-model `SaltSession` (`cache_salt` / `prompt_cache_key` / `session_id`): records cross-model conversation history and model switch trajectory (`switches`, `last_model`), isolates per-model FP8-KV / Recurrent / QSA caches across swaps (`A → B → A` prefix reuse), supports `continue_session: true` incremental continuation, sticky `"model": "auto"` routing, and `GET/DELETE /sessions/<salt>`.
 
 ---
 
 ## Repository Structure
 
-Organized into high-cohesion domain modules with **all 74 source files strictly `< 800` lines**, **pure data structs + top-level free functions** (Zig 0.14 data-oriented design, zero `class` / zero struct methods), and **100% preserved C ABI (`87/87` `orlm_*` symbols in `liborlm_cuda.a`)**:
+Organized into high-cohesion domain modules with **all source files strictly `< 800` lines** (and new modules `< 400` lines), **pure data structs + top-level free functions** (Zig 0.14 data-oriented design, zero `class` / zero struct methods), and clean C ABI (`88` `orlm_*` symbols in `liborlm_cuda.a`):
 
 ```text
 orlm/
 ├── build.zig
 ├── cuda/                        # Custom Volta sm_70 CUDA kernel library (liborlm_cuda.a)
 │   ├── Makefile                 # Parallel per-domain compilation
-│   ├── orlm_cuda.h              # Public C ABI header (87 exported symbols)
+│   ├── orlm_cuda.h              # Public C ABI header (88 exported symbols)
 │   ├── orlm_cuda_internal.cuh   # Internal CUDA runtime context & error helpers
-│   ├── core/                    # runtime.cu, ops.cu
+│   ├── core/                    # runtime.cu (+ orlm_cuda_h2d_staged), ops.cu
 │   ├── quant/                   # quant_tables.cuh, dequant.cu, gemv_dot.cuh, gemv.cu
 │   ├── fp8/                     # fp8_common.cuh, fp8_gemv.cu, bf16_gemv.cu, int4_lm_head.cu
 │   ├── attention/               # kv_common.cuh, kv_write.cu, paged_decode.cu, flash_prefill.cu, qsa_index.cu, qsa_attn.cu
 │   ├── deltanet/                # deltanet_internal.cuh, decode.cu, prefill_chunked.cu
 │   └── qwen4/                   # qwen4_common.cuh, hyper_conn.cu, ple.cu, moe_router.cu, moe_decode.cu, moe_prefill.cu, shared_expert.cu
 ├── src/                         # Zig 0.14 pure-data structs + free-function modules
-│   ├── main.zig                 # CLI entrypoint (serve / verify / bench)
-│   ├── tests.zig                # Unit test suite (9 groups, CPU & CUDA-linked)
+│   ├── main.zig                 # CLI entrypoint (serve [single/multi-model] / verify / bench)
+│   ├── tests.zig                # Unit test suite (14 tests, CPU & CUDA-linked)
 │   ├── ffi/cuda.zig             # Typed Zig FFI over orlm_cuda.h
 │   ├── format/                  # gguf.zig, safetensors.zig
 │   ├── text/                    # tokenizer.zig, chat_template.zig
 │   ├── sampling/                # sampler.zig, adaptive_mtp.zig
 │   ├── cache/                   # kv_pool.zig, qsa_pool.zig, recurrent_slot.zig
-│   │   └── salt/                # root.zig, arena.zig, types.zig, host_tier.zig, disk_tier.zig, manager.zig
-│   ├── model/                   # root, types, stage_plan, uploader, loader_safetensors, loader_gguf,
-│   │                            # init_runtime, cuda_graphs, ops, hyper_conn, attention, moe, trunk,
-│   │                            # mtp, generate, batch_forward, batch_seq
-│   └── server/                  # root.zig, batch_policy.zig, http.zig, metrics.zig, scheduler.zig, handlers.zig
-└── scripts/                     # bench_e2e.py, deploy_node03.sh, orlm_patrol.py
+│   │   └── salt/                # root, arena, session, transcript, types, host_tier, disk_tier, manager
+│   ├── model/                   # root, types, stage_plan, model_spec, host_slab, host_relocate,
+│   │                            # host_bake_util, host_bake_st, host_image, fast_load, uploader,
+│   │                            # loader_safetensors, loader_gguf, init_runtime, cuda_graphs, ops,
+│   │                            # hyper_conn, attention, moe, trunk, mtp, generate, batch_forward, batch_seq
+│   └── server/                  # root, batch_policy, http, metrics, model_pool, scheduler, admin_handlers, handlers
+└── scripts/                     # bench_e2e.py, deploy_node03.sh, orlm_patrol.py, test_multimodel_salt.py
 ```
 
 ---
@@ -212,21 +218,43 @@ zig build -Doptimize=ReleaseFast
   --mtp-draft 3 --adaptive-mtp --cuda-graph --max-batch 4 \
   --spill-dir /opt/orlm/spill/gpu2
 
+# Multi-Model System-RAM Residency + Fast GPU Swap + Cross-Model salt_context Sessions
+./zig-out/bin/orlm serve \
+  -m /opt/models/Qwen4-35B-A3B-FP8 \
+  -m /opt/models/Qwen3.8-27B-FP8 \
+  -m /opt/models/Qwen3.8-27B-UD-Q4_K_M.gguf \
+  --gpus 0,1 --host 0.0.0.0 --port 9001 \
+  --host-ram-gb 16 --max-contexts 16 --spill-dir /opt/orlm/spill/multi
+
+# Hybrid per-model GPU affinity (Qwen4 resident on GPUs 0,1; Qwen3.8 FP8 & GGUF fast-swapping on GPU 2)
+./zig-out/bin/orlm serve \
+  -m qwen4=/opt/models/Qwen4-35B-A3B-FP8@gpus=0,1,mtp=5 \
+  -m qwen38=/opt/models/Qwen3.8-27B-FP8@gpu=2,mtp=3 \
+  -m qwen38-q4=/opt/models/Qwen3.8-27B-UD-Q4_K_M.gguf@gpu=2 \
+  --host 0.0.0.0 --port 9001 --host-ram-gb 16
+
 # Run 12-gate automated HTTP patrol & concurrency stress test
 python3 scripts/orlm_patrol.py --endpoints http://127.0.0.1:9001,http://127.0.0.1:9003 --concurrency 4
+
+# Run multi-model swap + cross-model salt_context E2E verification
+python3 scripts/test_multimodel_salt.py --base http://127.0.0.1:9001 --model-a Qwen4-35B-A3B-FP8 --model-b Qwen3.8-27B-FP8
 ```
 
 ### Key CLI Flags
-- `--gpu <id>` / `--gpus <id0,id1,...>`: Single-GPU or multi-GPU pipeline parallelism (`1..4` GPUs).
-- `--mtp-draft <1..5>` / `--no-mtp`: Configure speculative draft depth or disable MTP.
+- `-m <spec>` (repeatable in `serve`): Model path or `[alias=]path[@gpus=0,1;mtp=5;no-mtp;fp8_dense;bf16_dense]`. Multiple `-m` flags enable Host-RAM pre-baking and fast GPU swapping.
+- `--default-model <id>`, `--lazy-gpu`, `--keep-in-ram`, `--pin-model-weights`: Control startup default GPU model, deferred GPU materialization, single-model Host-RAM caching, and pinned Host weight slabs.
+- `--gpu <id>` / `--gpus <id0,id1,...>`: Default single-GPU or multi-GPU pipeline parallelism (`1..4` GPUs).
+- `--mtp-draft <1..5>` / `--no-mtp`: Configure speculative draft depth or disable MTP (defaults automatically to `5` for Qwen4, `3` for Qwen3.8 in multi-model mode).
 - `--adaptive-mtp` (default) / `--fixed-mtp`: Enable/disable online acceptance-rate draft-length adaptation.
 - `--cuda-graph` (default) / `--no-cuda-graph`: Enable/disable CUDA Graph capture + startup pre-warming.
 - `--max-batch <1..6>` (default `4`): Max concurrent sequences for iteration-level continuous batching.
 - `--bf16-dense` (default) / `--fp8-dense`, `--bf16-lm-head`: Precision controls for Qwen4 dense projections and `lm_head`.
-- `--host-ram-gb <N>`, `--max-contexts <N>`, `--spill-dir <path>`: 3-tier `cache_salt` offload controls.
+- `--host-ram-gb <N>`, `--max-contexts <N>`, `--spill-dir <path>`: Shared cross-model 3-tier `cache_salt` offload controls.
 
 ### HTTP Endpoints (`:9001`, `:9003`)
-- `POST /v1/chat/completions` (non-streaming & async SSE streaming + `reasoning_content` split + `cache_salt` + `tools`)
-- `POST /v1/responses` (`prompt_cache_key`)
+- `POST /v1/chat/completions` (non-streaming & async SSE streaming + `reasoning_content` split + `cache_salt` / `session_id` + `continue_session` + `"model": "auto"` sticky routing + `tools`)
+- `POST /v1/responses` (`prompt_cache_key`, `previous_response_id` cross-model continuation)
 - `POST /v1/completions` & `POST /completion`
-- `POST /tokenize`, `GET /v1/models`, `GET /health`, `GET /contexts`, `GET /metrics` (Prometheus `0.0.4`)
+- `GET /v1/models`, `POST /v1/models/load`, `POST /v1/models/unload` (explicit RAM ↔ GPU swap control)
+- `GET /sessions`, `GET /sessions/<salt>`, `DELETE /sessions/<salt>` (cross-model session history, per-model cache residency, model switch trajectory)
+- `POST /tokenize`, `GET /health`, `GET /contexts`, `GET /metrics` (Prometheus `0.0.4`, including multi-model residency & switch gauges)

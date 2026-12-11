@@ -30,9 +30,9 @@ pub fn generate(
     const last_st = &self.stages[self.stages.len - 1];
     cuda.bindThread(self.stages[0].cuda_ctx);
 
-    const ev_before = self.salt_mgr.stats.total_evictions;
-    const rs_before = self.salt_mgr.stats.total_restores;
-    const drs_before = self.salt_mgr.stats.total_disk_restores;
+    const ev_before = self.salt_mgr.store.stats.total_evictions;
+    const rs_before = self.salt_mgr.store.stats.total_restores;
+    const drs_before = self.salt_mgr.store.stats.total_disk_restores;
     const t_ctx0 = std.time.microTimestamp();
 
     const ctx = try salt_cache.acquireForRequest(&self.salt_mgr, salt_opt, prompt_tokens);
@@ -40,9 +40,9 @@ pub fn generate(
 
     const t_ctx1 = std.time.microTimestamp();
     stats.evict_restore_ms = @as(f64, @floatFromInt(t_ctx1 - t_ctx0)) / 1000.0;
-    stats.salt_evicted_other = (self.salt_mgr.stats.total_evictions > ev_before);
-    stats.salt_restored_from_disk = (self.salt_mgr.stats.total_disk_restores > drs_before);
-    stats.salt_restored_from_host = (self.salt_mgr.stats.total_restores > rs_before) and !stats.salt_restored_from_disk;
+    stats.salt_evicted_other = (self.salt_mgr.store.stats.total_evictions > ev_before);
+    stats.salt_restored_from_disk = (self.salt_mgr.store.stats.total_disk_restores > drs_before);
+    stats.salt_restored_from_host = (self.salt_mgr.store.stats.total_restores > rs_before) and !stats.salt_restored_from_disk;
 
     const cached_n = try salt_cache.matchPrefixOrReset(&self.salt_mgr, ctx, prompt_tokens);
     stats.cached_tokens = cached_n;

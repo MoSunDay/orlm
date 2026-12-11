@@ -3,14 +3,15 @@ const cuda = @import("../../ffi/cuda.zig");
 const kv_pool = @import("../kv_pool.zig");
 const qsa_pool = @import("../qsa_pool.zig");
 const recurrent_slot = @import("../recurrent_slot.zig");
-const arena = @import("arena.zig");
+const session = @import("session.zig");
 
-pub const ContextLocation = enum {
-    empty,
-    gpu_resident,
-    host_evicted,
-    disk_evicted,
-};
+pub const ContextLocation = session.ContextLocation;
+pub const SaltContext = session.SaltContext;
+pub const SaltStats = session.SaltStats;
+pub const SessionMessage = session.SessionMessage;
+pub const ModelSwitchEvent = session.ModelSwitchEvent;
+pub const SaltSession = session.SaltSession;
+pub const SharedSaltStore = session.SharedSaltStore;
 
 pub const StageCacheHandle = struct {
     cuda_ctx: *cuda.CudaCtx,
@@ -19,63 +20,15 @@ pub const StageCacheHandle = struct {
     qsa_k_comp: ?*qsa_pool.QsaCompressedKPool = null,
 };
 
-/// One isolated OpenCoder `cache_salt` session context across 1..N pipeline stages.
-pub const SaltContext = struct {
-    salt: []u8,
-    location: ContextLocation = .empty,
-    last_access_tick: u64 = 0,
-    tokens: std.ArrayList(i32),
-
-    main_pages: std.ArrayList(i32),
-    mtp_pages: std.ArrayList(i32),
-    rs_slot_idx: ?usize = null,
-
-    host_span: arena.Span = .{ .offset = 0, .size = 0 },
-    host_live_bytes: usize = 0,
-    host_num_pages: usize = 0,
-    host_num_qsa_blocks: usize = 0,
-    host_has_mtp: bool = false,
-
-    ckpt_span: arena.Span = .{ .offset = 0, .size = 0 },
-    ckpt_token_len: usize = 0,
-
-    disk_path: ?[]u8 = null,
-    disk_bytes: usize = 0,
-    disk_host_size: usize = 0,
-    disk_ckpt_size: usize = 0,
-
-    last_h_valid: bool = false,
-    mtp_valid: bool = true,
-    is_ephemeral: bool = false,
-    evict_count: u64 = 0,
-    restore_count: u64 = 0,
-    disk_evict_count: u64 = 0,
-    disk_restore_count: u64 = 0,
-};
-
-pub const SaltStats = struct {
-    total_evictions: u64 = 0,
-    total_restores: u64 = 0,
-    total_disk_spills: u64 = 0,
-    total_disk_restores: u64 = 0,
-    total_context_lru_purges: u64 = 0,
-    total_evict_bytes: u64 = 0,
-    total_restore_bytes: u64 = 0,
-    total_disk_spill_bytes: u64 = 0,
-    total_disk_restore_bytes: u64 = 0,
-    total_evict_us: u64 = 0,
-    total_restore_us: u64 = 0,
-    total_disk_spill_us: u64 = 0,
-    total_disk_restore_us: u64 = 0,
-    salt_prefix_hits: u64 = 0,
-    salt_prefix_tokens_saved: u64 = 0,
-};
-
 pub const MAX_RS_SLOTS: usize = 6;
 
-/// 3-Tier OpenCoder `cache_salt` Multi-Slot Session Manager state.
+/// Per-GPU-loaded-model attachment to the global cross-model SharedSaltStore.
 pub const SaltContextManager = struct {
     allocator: std.mem.Allocator,
+    store: *SharedSaltStore,
+    owns_store: bool = false,
+    model_id: []u8,
+    layout_hash: u64,
     stages: []StageCacheHandle,
     cuda_ctx: *cuda.CudaCtx,
     main_kv: *kv_pool.PagedKvPool,
@@ -85,16 +38,35 @@ pub const SaltContextManager = struct {
     n_slots: usize = 1,
     rs_in_use: [MAX_RS_SLOTS]bool = .{false} ** MAX_RS_SLOTS,
     rs_pinned: [MAX_RS_SLOTS]bool = .{false} ** MAX_RS_SLOTS,
-    host_arena: arena.PinnedHostArena,
-    contexts: std.StringHashMap(*SaltContext),
-    max_contexts: usize,
-    spill_dir: []u8,
-    disk_used_bytes: usize = 0,
-    next_file_seq: u64 = 1,
-    tick: u64 = 0,
-    stats: SaltStats = .{},
     ephemerals: [MAX_RS_SLOTS]?*SaltContext = .{null} ** MAX_RS_SLOTS,
 };
+
+pub fn computeLayoutHash(
+    stages: []const StageCacheHandle,
+    mtp_kv: ?*kv_pool.PagedKvPool,
+    mtp_qsa_k_comp: ?*qsa_pool.QsaCompressedKPool,
+) u64 {
+    var h = std.hash.Wyhash.init(0x4F524C4D_53414C54);
+    const ns: u64 = stages.len;
+    h.update(std.mem.asBytes(&ns));
+    for (stages) |st| {
+        const rs_b: u64 = st.rs_slot.total_bytes;
+        const kv_b: u64 = st.main_kv.page_bytes;
+        const qsa_l: u64 = if (st.qsa_k_comp) |qk| qk.n_layers else 0;
+        const qsa_d: u64 = if (st.qsa_k_comp) |qk| qk.idx_head_dim else 0;
+        h.update(std.mem.asBytes(&rs_b));
+        h.update(std.mem.asBytes(&kv_b));
+        h.update(std.mem.asBytes(&qsa_l));
+        h.update(std.mem.asBytes(&qsa_d));
+    }
+    const mtp_b: u64 = if (mtp_kv) |mk| mk.page_bytes else 0;
+    const mqsa_l: u64 = if (mtp_qsa_k_comp) |mq| mq.n_layers else 0;
+    const mqsa_d: u64 = if (mtp_qsa_k_comp) |mq| mq.idx_head_dim else 0;
+    h.update(std.mem.asBytes(&mtp_b));
+    h.update(std.mem.asBytes(&mqsa_l));
+    h.update(std.mem.asBytes(&mqsa_d));
+    return h.final();
+}
 
 pub fn totalRsBytes(mgr: *const SaltContextManager) usize {
     var tot: usize = 0;

@@ -24,6 +24,11 @@ pub const KvSaltSnapshot = struct {
     salt_lru_purges_total: u64 = 0,
     salt_prefix_hits_total: u64 = 0,
     salt_prefix_tokens_saved_total: u64 = 0,
+    models_registered: usize = 1,
+    models_gpu_resident: usize = 1,
+    models_ram_cached: usize = 0,
+    cross_model_sessions: usize = 0,
+    cross_model_session_switches_total: u64 = 0,
 };
 
 pub const RequestObservation = struct {
@@ -76,6 +81,10 @@ pub const MetricsRegistry = struct {
     mtp_last_acceptance_ratio: f64 = 0.0,
     mtp_current_draft_length: usize = 0,
 
+    model_switches_total: u64 = 0,
+    model_switch_seconds_total: f64 = 0.0,
+    last_model_switch_seconds: f64 = 0.0,
+
     kv_salt: KvSaltSnapshot = .{},
 };
 
@@ -100,6 +109,23 @@ pub fn decInflight(reg: *MetricsRegistry) void {
     reg.mu.lock();
     defer reg.mu.unlock();
     if (reg.requests_inflight > 0) reg.requests_inflight -= 1;
+}
+
+pub fn recordModelSwitch(reg: *MetricsRegistry, switch_ms: f64, active_model: []const u8, snap_opt: ?KvSaltSnapshot) void {
+    reg.mu.lock();
+    defer reg.mu.unlock();
+    reg.model_switches_total += 1;
+    const s = switch_ms / 1000.0;
+    reg.model_switch_seconds_total += s;
+    reg.last_model_switch_seconds = s;
+    if (active_model.len > 0) reg.model_name = active_model;
+    if (snap_opt) |sn| reg.kv_salt = sn;
+}
+
+pub fn updateSnapshot(reg: *MetricsRegistry, snap: KvSaltSnapshot) void {
+    reg.mu.lock();
+    defer reg.mu.unlock();
+    reg.kv_salt = snap;
 }
 
 pub fn recordRequest(reg: *MetricsRegistry, obs: RequestObservation, snap_opt: ?KvSaltSnapshot) void {
@@ -363,6 +389,42 @@ pub fn formatPrometheus(reg: *MetricsRegistry, allocator: std.mem.Allocator) ![]
         copy.kv_salt.salt_prefix_hits_total,
         copy.kv_salt.salt_prefix_tokens_saved_total,
         salt_hit_ratio,
+    });
+    try w.print(
+        \\# HELP orlm_models_registered Total models registered in this ORLM instance.
+        \\# TYPE orlm_models_registered gauge
+        \\orlm_models_registered {d}
+        \\# HELP orlm_models_gpu_resident Number of models currently loaded on GPU VRAM.
+        \\# TYPE orlm_models_gpu_resident gauge
+        \\orlm_models_gpu_resident {d}
+        \\# HELP orlm_models_ram_cached Number of models pre-baked and resident in Host RAM ready for fast GPU load.
+        \\# TYPE orlm_models_ram_cached gauge
+        \\orlm_models_ram_cached {d}
+        \\# HELP orlm_model_switches_total Total GPU model swap/load transitions from Host RAM.
+        \\# TYPE orlm_model_switches_total counter
+        \\orlm_model_switches_total {d}
+        \\# HELP orlm_model_switch_seconds_total Cumulative seconds spent swapping models between Host RAM and GPU.
+        \\# TYPE orlm_model_switch_seconds_total counter
+        \\orlm_model_switch_seconds_total {d:.6}
+        \\# HELP orlm_last_model_switch_seconds Duration of the most recent GPU model switch (seconds).
+        \\# TYPE orlm_last_model_switch_seconds gauge
+        \\orlm_last_model_switch_seconds {d:.6}
+        \\# HELP orlm_cross_model_sessions Active logical cross-model salt_context sessions.
+        \\# TYPE orlm_cross_model_sessions gauge
+        \\orlm_cross_model_sessions {d}
+        \\# HELP orlm_cross_model_session_switches_total Total cross-model switches recorded across salt sessions.
+        \\# TYPE orlm_cross_model_session_switches_total counter
+        \\orlm_cross_model_session_switches_total {d}
+        \\
+    , .{
+        copy.kv_salt.models_registered,
+        copy.kv_salt.models_gpu_resident,
+        copy.kv_salt.models_ram_cached,
+        copy.model_switches_total,
+        copy.model_switch_seconds_total,
+        copy.last_model_switch_seconds,
+        copy.kv_salt.cross_model_sessions,
+        copy.kv_salt.cross_model_session_switches_total,
     });
 
     return buf.toOwnedSlice();

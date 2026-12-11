@@ -60,6 +60,8 @@ int orlm_cuda_d2d(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_dev, size
 
 int orlm_cuda_dma_d2h_async(orlm_cuda_ctx_t* ctx, void* dst_pinned, const void* src_dev, size_t bytes);
 int orlm_cuda_dma_h2d_async(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_pinned, size_t bytes);
+int orlm_cuda_h2d_staged(orlm_cuda_ctx_t* ctx, void* dst_dev, const void* src_host, size_t bytes,
+                         void* pinned0, void* pinned1, size_t chunk_bytes);
 int orlm_cuda_dma_wait_compute(orlm_cuda_ctx_t* ctx);
 int orlm_cuda_compute_wait_dma(orlm_cuda_ctx_t* ctx);
 

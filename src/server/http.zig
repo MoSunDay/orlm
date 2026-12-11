@@ -43,8 +43,8 @@ pub fn readHttpRequest(allocator: std.mem.Allocator, stream: std.net.Stream) !Ht
             const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
             if (std.ascii.eqlIgnoreCase(k, "content-length")) {
                 content_len = std.fmt.parseInt(usize, v, 10) catch 0;
-            } else if (std.ascii.eqlIgnoreCase(k, "x-cache-salt")) {
-                if (v.len > 0) header_salt = try allocator.dupe(u8, v);
+            } else if (std.ascii.eqlIgnoreCase(k, "x-cache-salt") or std.ascii.eqlIgnoreCase(k, "x-session-id")) {
+                if (v.len > 0 and header_salt == null) header_salt = try allocator.dupe(u8, v);
             }
         }
     }
@@ -91,6 +91,9 @@ pub fn extractSalt(obj: std.json.ObjectMap, header_salt: ?[]const u8) ?[]const u
     if (obj.get("prompt_cache_key")) |v| {
         if (v == .string and v.string.len > 0) return v.string;
     }
+    if (obj.get("session_id")) |v| {
+        if (v == .string and v.string.len > 0) return v.string;
+    }
     if (obj.get("extra_body")) |eb| {
         if (eb == .object) {
             if (eb.object.get("cache_salt")) |v| {
@@ -99,9 +102,45 @@ pub fn extractSalt(obj: std.json.ObjectMap, header_salt: ?[]const u8) ?[]const u
             if (eb.object.get("prompt_cache_key")) |v| {
                 if (v == .string and v.string.len > 0) return v.string;
             }
+            if (eb.object.get("session_id")) |v| {
+                if (v == .string and v.string.len > 0) return v.string;
+            }
         }
     }
     return header_salt;
+}
+
+pub fn extractModel(obj: std.json.ObjectMap) ?[]const u8 {
+    if (obj.get("model")) |v| {
+        if (v == .string) {
+            const t = std.mem.trim(u8, v.string, " \t\r\n");
+            if (t.len > 0) return t;
+        }
+    }
+    return null;
+}
+
+pub fn extractContinueSession(obj: std.json.ObjectMap) bool {
+    if (obj.get("continue_session")) |v| {
+        if (v == .bool) return v.bool;
+    }
+    if (obj.get("use_session_history")) |v| {
+        if (v == .bool) return v.bool;
+    }
+    if (obj.get("session_history")) |v| {
+        if (v == .string and std.mem.eql(u8, v.string, "append")) return true;
+    }
+    if (obj.get("extra_body")) |eb| {
+        if (eb == .object) {
+            if (eb.object.get("continue_session")) |v| {
+                if (v == .bool) return v.bool;
+            }
+            if (eb.object.get("use_session_history")) |v| {
+                if (v == .bool) return v.bool;
+            }
+        }
+    }
+    return false;
 }
 
 pub fn extractSampling(obj: std.json.ObjectMap) sampler.SamplingParams {
