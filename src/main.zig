@@ -1,11 +1,10 @@
 const std = @import("std");
 const build_options = @import("build_options");
-const gguf = @import("gguf.zig");
-const safetensors = @import("safetensors.zig");
-const tokenizer = @import("tokenizer.zig");
-const sampler = @import("sampler.zig");
-const model = if (!build_options.cpu_only) @import("model.zig") else struct {};
-const server = if (!build_options.cpu_only) @import("server.zig") else struct {};
+const gguf = @import("format/gguf.zig");
+const safetensors = @import("format/safetensors.zig");
+const tokenizer = @import("text/tokenizer.zig");
+const model = if (!build_options.cpu_only) @import("model/root.zig") else struct {};
+const server = if (!build_options.cpu_only) @import("server/root.zig") else struct {};
 
 pub fn main() !void {
     var gpa = std.heap.GeneralPurposeAllocator(.{}){};
@@ -128,9 +127,9 @@ pub fn main() !void {
     const spill_dir = spill_dir_arg orelse try std.fmt.bufPrint(&default_spill_buf, "/opt/orlm/spill/gpu{d}", .{gpu_id});
 
     if (is_gguf) {
-        gf_opt = try gguf.GgufFile.open(allocator, model_path);
-        tok = try tokenizer.Tokenizer.init(allocator, &gf_opt.?);
-        eng = try model.Engine.initFromGguf(allocator, &gf_opt.?, .{
+        gf_opt = try gguf.open(allocator, model_path);
+        tok = try tokenizer.init(allocator, &gf_opt.?);
+        eng = try model.initFromGguf(allocator, &gf_opt.?, .{
             .device_id = gpu_id,
             .gpu_ids = gpu_list_buf[0..gpu_list_len],
             .host_ram_gb = host_ram_gb,
@@ -143,9 +142,9 @@ pub fn main() !void {
             .max_batch = max_batch,
         });
     } else {
-        st_opt = try safetensors.SafetensorsDir.open(allocator, model_path);
-        tok = try tokenizer.Tokenizer.initFromHfDir(allocator, model_path);
-        eng = try model.Engine.initFromSafetensors(allocator, &st_opt.?, .{
+        st_opt = try safetensors.open(allocator, model_path);
+        tok = try tokenizer.initFromHfDir(allocator, model_path);
+        eng = try model.initFromSafetensors(allocator, &st_opt.?, .{
             .device_id = gpu_id,
             .gpu_ids = gpu_list_buf[0..gpu_list_len],
             .host_ram_gb = host_ram_gb,
@@ -161,10 +160,10 @@ pub fn main() !void {
         });
     }
     defer {
-        eng.deinit();
-        tok.deinit();
-        if (gf_opt) |*g| g.close();
-        if (st_opt) |*s| s.close();
+        model.deinit(eng);
+        tokenizer.deinit(&tok);
+        if (gf_opt) |*g| gguf.close(g);
+        if (st_opt) |*s| safetensors.close(s);
     }
 
     const t_load = std.time.milliTimestamp() - t0;
@@ -173,20 +172,20 @@ pub fn main() !void {
     const stops = [_]i32{ tok.eos_id, tok.im_end_id };
 
     if (std.mem.eql(u8, mode, "serve")) {
-        var srv = server.Server.init(allocator, eng, &tok, eng.cfg.name, host, port);
-        try srv.run();
+        var srv = server.init(allocator, eng, &tok, eng.cfg.name, host, port);
+        try server.run(&srv);
         return;
     }
 
     if (std.mem.eql(u8, mode, "verify")) {
-        const ids = try tok.encode(allocator, prompt_arg, true);
+        const ids = try tokenizer.encode(&tok, allocator, prompt_arg, true);
         defer allocator.free(ids);
 
         var out_ids = std.ArrayList(i32).init(allocator);
         defer out_ids.deinit();
 
-        const st = try eng.generate(ids, null, .{ .temperature = 0.0, .max_tokens = n_predict }, &stops, null, null, &out_ids);
-        const text = try tok.decode(allocator, out_ids.items);
+        const st = try model.generate(eng, ids, null, .{ .temperature = 0.0, .max_tokens = n_predict }, &stops, null, null, &out_ids);
+        const text = try tokenizer.decode(&tok, allocator, out_ids.items);
         defer allocator.free(text);
 
         const pre_tps = if (st.prefill_ms > 0) @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / st.prefill_ms else 0.0;
@@ -198,15 +197,14 @@ pub fn main() !void {
             st.prefill_ms, pre_tps, st.decode_ms, dec_tps, st.draft_accepted, st.draft_total, st.avg_mtp_draft,
         });
     } else if (std.mem.eql(u8, mode, "bench")) {
-        // 1. Short bench
         {
             const p = "Write a detailed essay about the history of computing.";
-            const ids = try tok.encode(allocator, p, true);
+            const ids = try tokenizer.encode(&tok, allocator, p, true);
             defer allocator.free(ids);
             var out = std.ArrayList(i32).init(allocator);
             defer out.deinit();
-            const st = try eng.generate(ids, null, .{ .temperature = 0.0, .max_tokens = 256 }, &stops, null, null, &out);
-            const txt = try tok.decode(allocator, out.items);
+            const st = try model.generate(eng, ids, null, .{ .temperature = 0.0, .max_tokens = 256 }, &stops, null, null, &out);
+            const txt = try tokenizer.decode(&tok, allocator, out.items);
             defer allocator.free(txt);
             const pre_tps = @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / @max(st.prefill_ms, 0.001);
             const dec_tps = @as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / @max(st.decode_ms, 0.001);
@@ -215,8 +213,7 @@ pub fn main() !void {
             });
             std.debug.print("  prefix: {s}\n", .{txt[0..@min(txt.len, 160)]});
         }
-        // 2. 4K and 32K bench
-        const base_ids = try tok.encode(allocator, "The quick brown fox jumps over the lazy dog. ", true);
+        const base_ids = try tokenizer.encode(&tok, allocator, "The quick brown fox jumps over the lazy dog. ", true);
         defer allocator.free(base_ids);
         const test_lens = [_]usize{ 4096, ctx_len };
         for (test_lens) |target_len| {
@@ -226,14 +223,13 @@ pub fn main() !void {
 
             var out = std.ArrayList(i32).init(allocator);
             defer out.deinit();
-            const st = try eng.generate(long_ids, null, .{ .temperature = 0.0, .max_tokens = 128 }, &stops, null, null, &out);
+            const st = try model.generate(eng, long_ids, null, .{ .temperature = 0.0, .max_tokens = 128 }, &stops, null, null, &out);
             const pre_tps = @as(f64, @floatFromInt(st.prefill_tokens)) * 1000.0 / @max(st.prefill_ms, 0.001);
             const dec_tps = @as(f64, @floatFromInt(st.generated_tokens)) * 1000.0 / @max(st.decode_ms, 0.001);
             std.debug.print("[BENCH ctx={d}] prompt={d} prefill={d:.1} tok/s ({d:.1}ms) | gen={d} decode={d:.2} tok/s ({d:.1}ms) | draft={d}/{d} (avg_draft={d:.2})\n", .{
                 target_len, st.prefill_tokens, pre_tps, st.prefill_ms, st.generated_tokens, dec_tps, st.decode_ms, st.draft_accepted, st.draft_total, st.avg_mtp_draft,
             });
         }
-        // 3. OpenCoder cache_salt GPU -> Host RAM Eviction & Restore benchmark!
         {
             const n_salt_tok: usize = 8192;
             var ids_a = try allocator.alloc(i32, n_salt_tok);
@@ -242,22 +238,22 @@ pub fn main() !void {
 
             var out1 = std.ArrayList(i32).init(allocator);
             defer out1.deinit();
-            const st_a1 = try eng.generate(ids_a, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out1);
+            const st_a1 = try model.generate(eng, ids_a, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out1);
             std.debug.print("[SALT A turn1 cold] cached={d} prefill={d} ({d:.1}ms) evict_restore={d:.1}ms\n", .{
                 st_a1.cached_tokens, st_a1.prefill_tokens, st_a1.prefill_ms, st_a1.evict_restore_ms,
             });
 
-            const ids_b = try tok.encode(allocator, "Hello from agent B, please write a short haiku.", true);
+            const ids_b = try tokenizer.encode(&tok, allocator, "Hello from agent B, please write a short haiku.", true);
             defer allocator.free(ids_b);
             var out_b = std.ArrayList(i32).init(allocator);
             defer out_b.deinit();
-            const st_b = try eng.generate(ids_b, "explore:session-B", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_b);
+            const st_b = try model.generate(eng, ids_b, "explore:session-B", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_b);
             std.debug.print("[SALT B arrives -> evicts A to Host RAM] evicted_other={} evict_ms={d:.1}ms host_used={d:.1}MB\n", .{
-                st_b.salt_evicted_other, st_b.evict_restore_ms,
+                st_b.salt_evicted_other,                                                         st_b.evict_restore_ms,
                 @as(f64, @floatFromInt(eng.salt_mgr.host_arena.used_bytes)) / (1024.0 * 1024.0),
             });
 
-            const turn2_extra = try tok.encode(allocator, "\nNow summarize the text above in one sentence.", true);
+            const turn2_extra = try tokenizer.encode(&tok, allocator, "\nNow summarize the text above in one sentence.", true);
             defer allocator.free(turn2_extra);
             var ids_a2 = std.ArrayList(i32).init(allocator);
             defer ids_a2.deinit();
@@ -267,7 +263,7 @@ pub fn main() !void {
 
             var out_a2 = std.ArrayList(i32).init(allocator);
             defer out_a2.deinit();
-            const st_a2 = try eng.generate(ids_a2.items, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_a2);
+            const st_a2 = try model.generate(eng, ids_a2.items, "act:session-A", .{ .temperature = 0.0, .max_tokens = 16 }, &stops, null, null, &out_a2);
             std.debug.print("[SALT A turn2 warm restore] restored={} cached={d} prefill_new={d} ({d:.1}ms) evict_restore={d:.1}ms\n", .{
                 st_a2.salt_restored_from_host, st_a2.cached_tokens, st_a2.prefill_tokens, st_a2.prefill_ms, st_a2.evict_restore_ms,
             });

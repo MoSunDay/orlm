@@ -1,49 +1,48 @@
 const std = @import("std");
-const gguf = @import("gguf.zig");
-const tokenizer = @import("tokenizer.zig");
-const chat_template = @import("chat_template.zig");
-const metrics = @import("metrics.zig");
-const adaptive_mtp = @import("adaptive_mtp.zig");
-const batch_policy = @import("batch_policy.zig");
+const gguf = @import("format/gguf.zig");
+const tokenizer = @import("text/tokenizer.zig");
+const chat_template = @import("text/chat_template.zig");
+const sampler = @import("sampling/sampler.zig");
+const adaptive_mtp = @import("sampling/adaptive_mtp.zig");
+const arena = @import("cache/salt/arena.zig");
+const stage_plan = @import("model/stage_plan.zig");
+const metrics = @import("server/metrics.zig");
+const batch_policy = @import("server/batch_policy.zig");
 
 test "adaptive_mtp controller adapts smoothly across acceptance regimes" {
-    // 1. High acceptance stays pinned at max_draft = 5
-    var hi = adaptive_mtp.AdaptiveMtpController.init(true, 5, true);
-    try std.testing.expectEqual(@as(usize, 5), hi.nextDraft(100));
-    for (0..5) |_| hi.observe(5, 5);
+    var hi = adaptive_mtp.init(true, 5, true);
+    try std.testing.expectEqual(@as(usize, 5), adaptive_mtp.nextDraft(&hi, 100));
+    for (0..5) |_| adaptive_mtp.observe(&hi, 5, 5);
     try std.testing.expectEqual(@as(usize, 5), hi.cur_draft);
 
-    // 2. Low acceptance (1/5 repeatedly) drops from 5 -> 3 (or 2) quickly
-    var lo = adaptive_mtp.AdaptiveMtpController.init(true, 5, true);
+    var lo = adaptive_mtp.init(true, 5, true);
     for (0..6) |_| {
-        const d = lo.nextDraft(100);
-        lo.observe(d, 1);
+        const d = adaptive_mtp.nextDraft(&lo, 100);
+        adaptive_mtp.observe(&lo, d, 1);
     }
     try std.testing.expect(lo.cur_draft <= 3);
 
-    // 3. Phase transition: after low regime, consecutive full accepts ramp back up to 5!
     for (0..6) |_| {
-        const d = lo.nextDraft(100);
-        lo.observe(d, d);
+        const d = adaptive_mtp.nextDraft(&lo, 100);
+        adaptive_mtp.observe(&lo, d, d);
     }
     try std.testing.expectEqual(@as(usize, 5), lo.cur_draft);
 
-    // 4. Disabled mode pins strictly to max_draft
-    var fixed = adaptive_mtp.AdaptiveMtpController.init(false, 5, true);
-    for (0..5) |_| fixed.observe(5, 0);
-    try std.testing.expectEqual(@as(usize, 5), fixed.nextDraft(100));
+    var fixed = adaptive_mtp.init(false, 5, true);
+    for (0..5) |_| adaptive_mtp.observe(&fixed, 5, 0);
+    try std.testing.expectEqual(@as(usize, 5), fixed.cur_draft);
 }
 
 test "prometheus metrics registry formatting and histograms" {
     const allocator = std.testing.allocator;
-    var reg = metrics.MetricsRegistry.init("Qwen4-35B-A3B-FP8", true, 5, 2, .{
+    var reg = metrics.init("Qwen4-35B-A3B-FP8", true, 5, 2, .{
         .max_context_tokens = 312000,
         .max_contexts = 10,
         .gpu_kv_pages_total = 19500,
         .gpu_kv_pages_used = 195,
     });
-    reg.incInflight();
-    reg.recordRequest(.{
+    metrics.incInflight(&reg);
+    metrics.recordRequest(&reg, .{
         .endpoint = .chat,
         .ok = true,
         .prompt_tokens = 100,
@@ -65,9 +64,9 @@ test "prometheus metrics registry formatting and histograms" {
         .salt_prefix_hits_total = 1,
         .salt_prefix_tokens_saved_total = 40,
     });
-    reg.decInflight();
+    metrics.decInflight(&reg);
 
-    const text = try reg.formatPrometheus(allocator);
+    const text = try metrics.formatPrometheus(&reg, allocator);
     defer allocator.free(text);
 
     try std.testing.expect(std.mem.indexOf(u8, text, "# TYPE orlm_ttft_seconds histogram") != null);
@@ -125,20 +124,20 @@ test "qwen4 chat_template formatting" {
 test "gguf and tokenizer golden vectors if model present" {
     const allocator = std.testing.allocator;
     const model_path = "/opt/models/Qwen3.8-27B-UD-Q4_K_M.gguf";
-    var gf = gguf.GgufFile.open(allocator, model_path) catch |err| {
-        if (err == error.FileNotFound) return; // local dev box without model
+    var gf = gguf.open(allocator, model_path) catch |err| {
+        if (err == error.FileNotFound) return;
         return err;
     };
-    defer gf.close();
+    defer gguf.close(&gf);
 
     try std.testing.expectEqual(@as(u32, 64), gf.config.block_count);
     try std.testing.expectEqual(@as(u32, 1), gf.config.nextn_predict_layers);
     try std.testing.expectEqual(@as(u32, 5120), gf.config.embedding_length);
-    try std.testing.expectEqual(@as(u32, 16), gf.config.numAttnLayers());
-    try std.testing.expectEqual(@as(u32, 48), gf.config.numRecrLayers());
+    try std.testing.expectEqual(@as(u32, 16), gguf.numAttnLayers(gf.config));
+    try std.testing.expectEqual(@as(u32, 48), gguf.numRecrLayers(gf.config));
 
-    var tok = try tokenizer.Tokenizer.init(allocator, &gf);
-    defer tok.deinit();
+    var tok = try tokenizer.init(allocator, &gf);
+    defer tokenizer.deinit(&tok);
 
     const Case = struct { text: []const u8, expected: []const i32 };
     const cases = [_]Case{
@@ -165,11 +164,11 @@ test "gguf and tokenizer golden vectors if model present" {
     };
 
     for (cases) |tc| {
-        const ids = try tok.encode(allocator, tc.text, true);
+        const ids = try tokenizer.encode(&tok, allocator, tc.text, true);
         defer allocator.free(ids);
         try std.testing.expectEqualSlices(i32, tc.expected, ids);
 
-        const decoded = try tok.decode(allocator, ids);
+        const decoded = try tokenizer.decode(&tok, allocator, ids);
         defer allocator.free(decoded);
         try std.testing.expectEqualStrings(tc.text, decoded);
     }
@@ -180,20 +179,16 @@ test "continuous batching policy handles salt isolation, FIFO admission, and MTP
     try std.testing.expectEqual(@as(usize, 4), batch_policy.clampMaxBatch(4));
     try std.testing.expectEqual(batch_policy.MAX_BATCH, batch_policy.clampMaxBatch(99));
 
-    // Un-salted requests never conflict and batch up to max_batch
     const active_empty: []const []const u8 = &.{};
     const pend_unsalted = [_]?[]const u8{ null, null, null, null };
     try std.testing.expectEqual(@as(?usize, 0), batch_policy.pickNextAdmissible(&pend_unsalted, active_empty, 4));
-    // With 3 more unsalted requests waiting, single-stream MTP is disabled so all 4 enter batched decode immediately
     try std.testing.expect(!batch_policy.shouldAllowMtpOnAdmit(true, 0, pend_unsalted[1..], null, 4));
 
-    // Single request alone enables MTP fast path!
     const pend_empty: []const ?[]const u8 = &.{};
     try std.testing.expect(batch_policy.shouldAllowMtpOnAdmit(true, 0, pend_empty, "sess-A", 4));
     try std.testing.expect(!batch_policy.shouldAllowMtpOnAdmit(false, 0, pend_empty, "sess-A", 4));
     try std.testing.expect(!batch_policy.shouldAllowMtpOnAdmit(true, 1, pend_empty, "sess-B", 4));
 
-    // Same-salt conflict skips colliding request and admits non-colliding request behind it!
     const active_a = [_][]const u8{"sess-A"};
     const pend_mixed = [_]?[]const u8{ "sess-A", "sess-B", null };
     try std.testing.expect(batch_policy.saltConflictsWithActive(" sess-A ", &active_a));
@@ -201,11 +196,56 @@ test "continuous batching policy handles salt isolation, FIFO admission, and MTP
     try std.testing.expect(!batch_policy.saltConflictsWithActive(null, &active_a));
     try std.testing.expectEqual(@as(?usize, 1), batch_policy.pickNextAdmissible(&pend_mixed, &active_a, 4));
 
-    // When ONLY same-salt request is behind sess-A, sess-A still gets full single-stream MTP!
     const pend_same = [_]?[]const u8{"sess-A"};
     try std.testing.expect(batch_policy.shouldAllowMtpOnAdmit(true, 0, &pend_same, "sess-A", 4));
 
-    // Capacity limit enforced
     const active_full = [_][]const u8{ "", "", "", "" };
     try std.testing.expectEqual(@as(?usize, null), batch_policy.pickNextAdmissible(&pend_unsalted, &active_full, 4));
+}
+
+test "pinned host arena coalesces adjacent freed spans and reclaims tail" {
+    const allocator = std.testing.allocator;
+    var a = try arena.init(allocator, 64 * 1024, false);
+    defer arena.deinit(&a);
+
+    const s1 = arena.alloc(&a, 4096).?;
+    const s2 = arena.alloc(&a, 8192).?;
+    const s3 = arena.alloc(&a, 4096).?;
+    try std.testing.expectEqual(@as(usize, 16384), a.used_bytes);
+
+    arena.free(&a, s2);
+    arena.free(&a, s1);
+    arena.free(&a, s3);
+    try std.testing.expectEqual(@as(usize, 0), a.used_bytes);
+    try std.testing.expectEqual(@as(usize, 0), a.committed_tail);
+}
+
+test "pipeline stage range partitioning balances 2-GPU Qwen4 layers" {
+    const r = stage_plan.computeStageRanges(40, 2, true, true);
+    try std.testing.expectEqual(@as(usize, 0), r[0].start);
+    try std.testing.expectEqual(@as(usize, 21), r[0].end);
+    try std.testing.expectEqual(@as(usize, 21), r[1].start);
+    try std.testing.expectEqual(@as(usize, 40), r[1].end);
+    try std.testing.expectEqual(@as(?usize, 0), stage_plan.tensorOwnerStage("model.language_model.layers.0.self_attn.q_proj.weight", r[0..2], true));
+    try std.testing.expectEqual(@as(?usize, 1), stage_plan.tensorOwnerStage("model.language_model.layers.25.mlp.gate.weight", r[0..2], true));
+    try std.testing.expectEqual(@as(?usize, 1), stage_plan.tensorOwnerStage("mtp.layers.0.mlp.gate.weight", r[0..2], true));
+    try std.testing.expectEqual(@as(?usize, null), stage_plan.tensorOwnerStage("model.language_model.embed_tokens.weight", r[0..2], true));
+}
+
+test "sampler greedy and speculative rejection sampling" {
+    const allocator = std.testing.allocator;
+    const logits = [_]f32{ 0.1, 3.5, -1.0, 2.0 };
+    try std.testing.expectEqual(@as(i32, 1), sampler.argmax(&logits));
+
+    var smpl = sampler.init(12345);
+    const greedy_tok = try sampler.sample(&smpl, allocator, &logits, .{ .temperature = 0.0 });
+    try std.testing.expectEqual(@as(i32, 1), greedy_tok);
+
+    const v_ok = try sampler.verifyDraftOrResample(&smpl, allocator, &logits, 1, .{ .temperature = 0.0 });
+    try std.testing.expect(v_ok.accepted);
+    try std.testing.expectEqual(@as(i32, 1), v_ok.token);
+
+    const v_rej = try sampler.verifyDraftOrResample(&smpl, allocator, &logits, 0, .{ .temperature = 0.0 });
+    try std.testing.expect(!v_rej.accepted);
+    try std.testing.expectEqual(@as(i32, 1), v_rej.token);
 }
