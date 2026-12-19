@@ -761,5 +761,6 @@ test {
     _ = @import("tests_qwen35.zig");
     _ = @import("tests_dynareason.zig");
     _ = @import("tests_dynareason_gen.zig");
+    _ = @import("tests_tool_call.zig");
     _ = @import("vision/root.zig");
 }

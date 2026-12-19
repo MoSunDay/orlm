@@ -1,4 +1,5 @@
 const std = @import("std");
+const tool_call = @import("tool_call.zig");
 
 pub const ChatMessage = struct {
     role: []const u8,
@@ -103,6 +104,11 @@ pub fn applyChatTemplate(
                 try out.appendSlice("\n</think>\n\n");
             }
             try out.appendSlice(content);
+            if (msg.tool_calls_json) |tcj| {
+                const xml = try tool_call.formatAssistantToolCalls(allocator, tcj, content.len > 0);
+                defer allocator.free(xml);
+                try out.appendSlice(xml);
+            }
             try out.appendSlice("<|im_end|>\n");
         } else if (std.mem.eql(u8, msg.role, "tool")) {
             const prev_is_tool = (i > num_sys) and std.mem.eql(u8, messages[i - 1].role, "tool");
@@ -175,6 +181,11 @@ fn applyQwen4ChatTemplate(
             try out.appendSlice(rc_trimmed);
             try out.appendSlice("</think>");
             try out.appendSlice(content);
+            if (msg.tool_calls_json) |tcj| {
+                const xml = try tool_call.formatAssistantToolCalls(allocator, tcj, content.len > 0);
+                defer allocator.free(xml);
+                try out.appendSlice(xml);
+            }
             try out.appendSlice("<|im_end|>\n");
         } else if (std.mem.eql(u8, role, "tool")) {
             try out.appendSlice("<|im_start|>tool\n");
