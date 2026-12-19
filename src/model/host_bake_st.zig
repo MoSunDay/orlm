@@ -38,13 +38,18 @@ pub fn bakeSafetensors(
     pin_weights: bool,
 ) !BakedSafetensors {
     if (n_stages == 0 or n_stages > types.MAX_GPUS) return error.InvalidGpuCount;
+    if (opts.parallel_mode == .tp and n_stages >= 2) {
+        std.debug.print("[ORLM] Note: TP={d} uses direct GPU loading (host-RAM pre-bake reserved for --parallel pp)\n", .{n_stages});
+        return error.TpHostBakeUnsupported;
+    }
 
     const cfg = st.config;
     const n_embd: usize = cfg.embedding_length;
     const vocab_size: usize = cfg.vocab_size;
 
-    const lm_head_t = safetensors.get(st, "lm_head.weight") orelse return error.MissingTensor;
     const embed_t = safetensors.get(st, "model.language_model.embed_tokens.weight") orelse return error.MissingTensor;
+    const lm_head_t = safetensors.resolveLmHead(st) orelse return error.MissingTensor;
+    const use_fp8_lm_head = opts.fp8_lm_head and lm_head_t.dtype == .bf16 and (vocab_size % 128) == 0 and (n_embd % 128) == 0;
     const host_embed_bf16 = safetensors.getBytes(st, embed_t);
 
     const has_mtp = opts.enable_mtp and (if (cfg.is_qwen4)
@@ -52,7 +57,7 @@ pub fn bakeSafetensors(
     else
         (safetensors.get(st, "mtp.fc.weight") != null));
     const upload_mtp_embd = has_mtp and cfg.is_qwen4 and embed_t.dtype == .bf16;
-    const upload_mtp_q4_head = has_mtp and cfg.is_qwen4 and lm_head_t.dtype == .bf16 and n_embd == 2048;
+    const upload_mtp_q4_head = has_mtp and lm_head_t.dtype == .bf16 and (n_embd & 511) == 0 and (cfg.is_qwen4 or opts.mtp_draft_quant == .int4);
 
     const stage_ranges_arr = stage_plan.computeStageRanges(cfg.block_count, n_stages, has_mtp, cfg.is_qwen4);
     const stage_ranges = stage_ranges_arr[0..n_stages];
@@ -78,7 +83,9 @@ pub fn bakeSafetensors(
             .cap = host_slabs[s].cap,
             .alloc = allocator,
             .st_dir = st,
-            .fp8_dense = opts.fp8_dense,
+            .fp8_dense = opts.fp8_dense or (opts.fp8_dense_mode != .off),
+            .fp8_dense_all = (opts.fp8_dense_mode == .all),
+            .mtp_draft_quant = opts.mtp_draft_quant,
         };
     }
 
@@ -91,7 +98,7 @@ pub fn bakeSafetensors(
         output_norm = try host_slab.pushF32Vec(&bakers[last_s], "model.language_model.norm.weight", true, false);
     }
 
-    const output_lm_head: types.GpuTensor = if (opts.fp8_lm_head and lm_head_t.dtype == .bf16) blk: {
+    const output_lm_head: types.GpuTensor = if (use_fp8_lm_head) blk: {
         const q = try safetensors.quantizeBf16ToFp8B128(allocator, safetensors.getBytes(st, lm_head_t), vocab_size, n_embd);
         defer allocator.free(q.fp8);
         defer allocator.free(q.scales);
@@ -234,8 +241,8 @@ pub fn bakeSafetensors(
             } else {
                 stage_attn_cnt[s] += 1;
                 lw.attn_q = try host_slab.pushProjDense(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj", .{il}));
-                lw.attn_k = try host_slab.pushProjDense(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_proj", .{il}));
-                lw.attn_v = try host_slab.pushProjDense(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.v_proj", .{il}));
+                lw.attn_k = try host_slab.pushProjDenseAll(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_proj", .{il}));
+                lw.attn_v = try host_slab.pushProjDenseAll(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.v_proj", .{il}));
                 lw.attn_output = try host_slab.pushProjDense(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj", .{il}));
                 lw.attn_q_norm = try host_slab.pushF32Vec(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{il}), true, false);
                 lw.attn_k_norm = try host_slab.pushF32Vec(&bakers[s], try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{il}), true, false);
@@ -262,29 +269,29 @@ pub fn bakeSafetensors(
         mtp.enorm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.pre_fc_norm_embedding.weight", true, false);
         mtp.hnorm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.pre_fc_norm_hidden.weight", true, false);
         if (cfg.is_qwen4) {
-            mtp.fc_embedding = try host_slab.pushProj(&bakers[last_s], "mtp.fc_embedding");
-            mtp.fc_hidden = try host_slab.pushProj(&bakers[last_s], "mtp.fc_hidden");
-            mtp.hc_mixer = try host_slab.pushHyperConn(&bakers[last_s], "mtp.hyper_connection_mixer", false);
+            mtp.fc_embedding = try host_slab.pushProjMtp(&bakers[last_s], "mtp.fc_embedding");
+            mtp.fc_hidden = try host_slab.pushProjMtp(&bakers[last_s], "mtp.fc_hidden");
+            mtp.hc_mixer = try host_slab.pushHyperConnMtp(&bakers[last_s], "mtp.hyper_connection_mixer", false);
             var ml = types.LayerWeights{
                 .is_recurrent = false,
                 .attn_idx = 0,
                 .recr_idx = 0,
-                .attn_hc = try host_slab.pushHyperConn(&bakers[last_s], "mtp.layers.0.attn_hyper_connection", true),
-                .mlp_hc = try host_slab.pushHyperConn(&bakers[last_s], "mtp.layers.0.mlp_hyper_connection", true),
-                .attn_q = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.q_proj"),
-                .attn_k = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.k_proj"),
-                .attn_v = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.v_proj"),
-                .attn_output = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.o_proj"),
+                .attn_hc = try host_slab.pushHyperConnMtp(&bakers[last_s], "mtp.layers.0.attn_hyper_connection", true),
+                .mlp_hc = try host_slab.pushHyperConnMtp(&bakers[last_s], "mtp.layers.0.mlp_hyper_connection", true),
+                .attn_q = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.q_proj"),
+                .attn_k = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.k_proj"),
+                .attn_v = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.v_proj"),
+                .attn_output = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.o_proj"),
                 .attn_q_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.self_attn.q_norm.weight", true, false),
                 .attn_k_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.self_attn.k_norm.weight", true, false),
             };
             if (gguf.hasQsa(cfg)) {
-                ml.qsa = try host_slab.pushQsa(&bakers[last_s], "mtp.layers.0.self_attn", stage_qsa_cnt[last_s]);
+                ml.qsa = try host_slab.pushQsaMtp(&bakers[last_s], "mtp.layers.0.self_attn", stage_qsa_cnt[last_s]);
             }
-            ml.moe = try host_slab.pushMoe(&bakers[last_s], "mtp.layers.0.mlp", cfg);
+            ml.moe = try host_slab.pushMoeMtp(&bakers[last_s], "mtp.layers.0.mlp", cfg);
             mtp.layer = ml;
         } else {
-            mtp.eh_proj = try host_slab.pushProj(&bakers[last_s], "mtp.fc");
+            mtp.eh_proj = try host_slab.pushProjMtp(&bakers[last_s], "mtp.fc");
             mtp.shared_head_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.norm.weight", true, false);
             mtp.layer = types.LayerWeights{
                 .is_recurrent = false,
@@ -292,15 +299,15 @@ pub fn bakeSafetensors(
                 .recr_idx = 0,
                 .attn_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.input_layernorm.weight", true, false),
                 .post_attn_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.post_attention_layernorm.weight", true, false),
-                .attn_q = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.q_proj"),
-                .attn_k = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.k_proj"),
-                .attn_v = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.v_proj"),
-                .attn_output = try host_slab.pushProjDense(&bakers[last_s], "mtp.layers.0.self_attn.o_proj"),
+                .attn_q = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.q_proj"),
+                .attn_k = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.k_proj"),
+                .attn_v = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.v_proj"),
+                .attn_output = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.self_attn.o_proj"),
                 .attn_q_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.self_attn.q_norm.weight", true, false),
                 .attn_k_norm = try host_slab.pushF32Vec(&bakers[last_s], "mtp.layers.0.self_attn.k_norm.weight", true, false),
-                .ffn_gate = try host_slab.pushProj(&bakers[last_s], "mtp.layers.0.mlp.gate_proj"),
-                .ffn_up = try host_slab.pushProj(&bakers[last_s], "mtp.layers.0.mlp.up_proj"),
-                .ffn_down = try host_slab.pushProj(&bakers[last_s], "mtp.layers.0.mlp.down_proj"),
+                .ffn_gate = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.mlp.gate_proj"),
+                .ffn_up = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.mlp.up_proj"),
+                .ffn_down = try host_slab.pushProjMtp(&bakers[last_s], "mtp.layers.0.mlp.down_proj"),
             };
         }
     }

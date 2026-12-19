@@ -123,6 +123,38 @@ __global__ void k_qwen4_mtp_add_embd(
 }
 
 
+__global__ void k_ple_dilated_conv1d_silu_add_batched(
+    const float* __restrict__ x_norm,
+    const float* __restrict__ gated_val,
+    const float* __restrict__ conv_w,
+    uint8_t* __restrict__ conv_state_slab,
+    size_t slot_stride_bytes,
+    float* __restrict__ h_inout,
+    int B, int channels, int dilation,
+    const orlm_batch_meta_t* __restrict__ meta_dev)
+{
+    const int c = blockIdx.x * blockDim.x + threadIdx.x;
+    const int b = blockIdx.y;
+    if (c >= channels || b >= B) return;
+
+    const int state_len = 3 * dilation;
+    float* cs = (float*)(conv_state_slab + (size_t)meta_dev->slot[b] * slot_stride_bytes);
+    const size_t off = (size_t)b * channels + c;
+    const float cur_x = x_norm[off];
+    const float4 w = ((const float4*)conv_w)[c];
+    const float s0 = cs[(size_t)0 * channels + c];
+    const float s1 = cs[(size_t)dilation * channels + c];
+    const float s2 = cs[(size_t)(2 * dilation) * channels + c];
+    const float acc = s0 * w.x + s1 * w.y + s2 * w.z + cur_x * w.w;
+    const float conv_out = acc / (1.0f + expf(-acc));
+    h_inout[off] += gated_val[off] + conv_out;
+
+    for (int i = 0; i < state_len - 1; ++i) {
+        cs[(size_t)i * channels + c] = cs[(size_t)(i + 1) * channels + c];
+    }
+    cs[(size_t)(state_len - 1) * channels + c] = cur_x;
+}
+
 extern "C" {
 
 int orlm_ple_gate_value(orlm_cuda_ctx_t* ctx, const float* key_norm, const float* query_norm, const float* val, float* gated_val, int M, int hc_count, int hidden_size) {
@@ -170,5 +202,20 @@ int orlm_qwen4_mtp_add_embd(orlm_cuda_ctx_t* ctx, const float* h_proj, const flo
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+
+int orlm_ple_dilated_conv1d_silu_add_batched_dev(
+    orlm_cuda_ctx_t* ctx,
+    const float* gated_val_norm, const float* gated_val,
+    const float* conv_w, void* conv_state_slab, size_t slot_stride_bytes,
+    float* h_inout, int B, int channels, int kernel_size, int dilation,
+    const orlm_batch_meta_t* meta_dev)
+{
+    (void)kernel_size;
+    dim3 grid((channels + 255) / 256, B);
+    k_ple_dilated_conv1d_silu_add_batched<<<grid, 256, 0, ctx->compute_stream>>>(
+        gated_val_norm, gated_val, conv_w, (uint8_t*)conv_state_slab, slot_stride_bytes,
+        h_inout, B, channels, dilation, meta_dev);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
 
 } // extern "C"

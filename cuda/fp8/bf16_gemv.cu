@@ -207,32 +207,43 @@ __global__ void k_bf16_gemv_rows(
     const int row = blockIdx.x * blockDim.y + threadIdx.y;
     if (row >= N) return;
     const int lane = threadIdx.x;
-    const int n_vec8 = K >> 3;
-    const uint4* w_row4 = (const uint4*)(W_bf16 + (size_t)row * K);
+    const uint16_t* w_row = W_bf16 + (size_t)row * K;
 
     float acc[M];
 #pragma unroll
     for (int m = 0; m < M; ++m) acc[m] = 0.0f;
 
-    for (int v = lane; v < n_vec8; v += 32) {
-        const uint4 raw = __ldg(w_row4 + v);
-        const float w0 = bf16_to_f32((uint16_t)(raw.x & 0xFFFFu));
-        const float w1 = bf16_to_f32((uint16_t)(raw.x >> 16));
-        const float w2 = bf16_to_f32((uint16_t)(raw.y & 0xFFFFu));
-        const float w3 = bf16_to_f32((uint16_t)(raw.y >> 16));
-        const float w4 = bf16_to_f32((uint16_t)(raw.z & 0xFFFFu));
-        const float w5 = bf16_to_f32((uint16_t)(raw.z >> 16));
-        const float w6 = bf16_to_f32((uint16_t)(raw.w & 0xFFFFu));
-        const float w7 = bf16_to_f32((uint16_t)(raw.w >> 16));
+    if ((K & 7) == 0) {
+        const int n_vec8 = K >> 3;
+        const uint4* w_row4 = (const uint4*)w_row;
+        for (int v = lane; v < n_vec8; v += 32) {
+            const uint4 raw = __ldg(w_row4 + v);
+            const float w0 = bf16_to_f32((uint16_t)(raw.x & 0xFFFFu));
+            const float w1 = bf16_to_f32((uint16_t)(raw.x >> 16));
+            const float w2 = bf16_to_f32((uint16_t)(raw.y & 0xFFFFu));
+            const float w3 = bf16_to_f32((uint16_t)(raw.y >> 16));
+            const float w4 = bf16_to_f32((uint16_t)(raw.z & 0xFFFFu));
+            const float w5 = bf16_to_f32((uint16_t)(raw.z >> 16));
+            const float w6 = bf16_to_f32((uint16_t)(raw.w & 0xFFFFu));
+            const float w7 = bf16_to_f32((uint16_t)(raw.w >> 16));
 
-        const int col0 = v * 8;
+            const int col0 = v * 8;
 #pragma unroll
-        for (int m = 0; m < M; ++m) {
-            const float4* xp = (const float4*)(x_f32 + (size_t)m * K + col0);
-            const float4 x0 = __ldg(xp + 0);
-            const float4 x1 = __ldg(xp + 1);
-            acc[m] += w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w
-                    + w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w;
+            for (int m = 0; m < M; ++m) {
+                const float4* xp = (const float4*)(x_f32 + (size_t)m * K + col0);
+                const float4 x0 = __ldg(xp + 0);
+                const float4 x1 = __ldg(xp + 1);
+                acc[m] += w0 * x0.x + w1 * x0.y + w2 * x0.z + w3 * x0.w
+                        + w4 * x1.x + w5 * x1.y + w6 * x1.z + w7 * x1.w;
+            }
+        }
+    } else {
+        for (int c = lane; c < K; c += 32) {
+            const float wt = bf16_to_f32(__ldg(w_row + c));
+#pragma unroll
+            for (int m = 0; m < M; ++m) {
+                acc[m] += wt * __ldg(x_f32 + (size_t)m * K + c);
+            }
         }
     }
 
@@ -330,6 +341,9 @@ int orlm_bf16_gemv(
     int M, int N, int K,
     int add_to_y)
 {
+    if (M >= 4 && (K & 127) == 0 && N >= 1024) {
+        return orlm_bf16_wmma_gemv(ctx, W_bf16, x_f32, y_f32, M, N, K, add_to_y);
+    }
     cudaStream_t s = ctx->compute_stream;
     if (M > 6) {
         for (int off = 0; off < M; off += 6) {
@@ -435,6 +449,19 @@ int orlm_bf16_gemv_multi4(
     const uint16_t* W3, float* Y3, int N3,
     int M, int K)
 {
+    if (M >= 4 && (K & 127) == 0 && (N0 + N1 + N2 + N3) >= 2048) {
+        return orlm_fp8_bf16_wmma_multi4(
+            ctx, x_f32,
+            W0, nullptr, Y0, N0, W1, nullptr, Y1, N1,
+            W2, nullptr, Y2, N2, W3, nullptr, Y3, N3, M, K);
+    }
+    if ((K & 511) != 0) {
+        if (N0 > 0 && W0 && Y0) { int rc = orlm_bf16_gemv(ctx, W0, x_f32, Y0, M, N0, K, 0); if (rc != 0) return rc; }
+        if (N1 > 0 && W1 && Y1) { int rc = orlm_bf16_gemv(ctx, W1, x_f32, Y1, M, N1, K, 0); if (rc != 0) return rc; }
+        if (N2 > 0 && W2 && Y2) { int rc = orlm_bf16_gemv(ctx, W2, x_f32, Y2, M, N2, K, 0); if (rc != 0) return rc; }
+        if (N3 > 0 && W3 && Y3) { int rc = orlm_bf16_gemv(ctx, W3, x_f32, Y3, M, N3, K, 0); if (rc != 0) return rc; }
+        return 0;
+    }
     if (M > 6) {
         for (int off = 0; off < M; off += 6) {
             int c = (M - off < 6) ? (M - off) : 6;

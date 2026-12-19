@@ -297,6 +297,25 @@ __global__ void k_embed_f16(const half* __restrict__ embd, const int32_t* __rest
     }
 }
 
+__global__ void k_embed_bf16_sharded(
+    const uint16_t* __restrict__ embd, const int32_t* __restrict__ ids,
+    float* __restrict__ out, int M, int n_embd, int32_t vocab_offset, int32_t local_vocab) {
+    int m = blockIdx.x;
+    if (m >= M) return;
+    int32_t local_tok = ids[m] - vocab_offset;
+    float* dst = out + (size_t)m * n_embd;
+    if (local_tok >= 0 && local_tok < local_vocab) {
+        const uint16_t* row = embd + (size_t)local_tok * n_embd;
+        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            dst[i] = __uint_as_float(((uint32_t)row[i]) << 16);
+        }
+    } else {
+        for (int i = threadIdx.x; i < n_embd; i += blockDim.x) {
+            dst[i] = 0.0f;
+        }
+    }
+}
+
 __global__ void k_embed_bf16(const uint16_t* __restrict__ embd, const int32_t* __restrict__ ids,
                              float* __restrict__ out, int M, int n_embd) {
     int m = blockIdx.x;
@@ -343,6 +362,20 @@ int orlm_embed_lookup(
             fprintf(stderr, "orlm_embed_lookup: unsupported qtype %d\n", qtype);
             return -1;
     }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_embed_lookup_sharded(
+    orlm_cuda_ctx_t* ctx,
+    const void* embd_bf16,
+    const int32_t* token_ids_dev,
+    float* out_f32,
+    int M, int n_embd,
+    int32_t vocab_offset, int32_t local_vocab)
+{
+    if (M <= 0) return 0;
+    k_embed_bf16_sharded<<<M, 256, 0, ctx->compute_stream>>>(
+        (const uint16_t*)embd_bf16, token_ids_dev, out_f32, M, n_embd, vocab_offset, local_vocab);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 

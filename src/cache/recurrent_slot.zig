@@ -263,3 +263,14 @@ pub fn replayArgsPingPong(rs: *const RecurrentSlot, recr_idx: usize, n_replay: i
         .save_pending = save_pending,
     };
 }
+
+pub fn replayArgsPingPongRange(rs: *const RecurrentSlot, recr_idx: usize, start_t: usize, count: i32, read_phase: usize) cuda.GdnReplay {
+    var rep = replayArgsPingPong(rs, recr_idx, count, 0, read_phase);
+    if (start_t > 0) {
+        rep.r_pk = rep.r_pk.? + start_t * (rs.pk_layer_floats / rs.max_pend);
+        rep.r_pv = rep.r_pv.? + start_t * (rs.pv_layer_floats / rs.max_pend);
+        rep.r_pg = rep.r_pg.? + start_t * (rs.pg_layer_floats / rs.max_pend);
+        rep.r_pb = rep.r_pb.? + start_t * (rs.pb_layer_floats / rs.max_pend);
+    }
+    return rep;
+}

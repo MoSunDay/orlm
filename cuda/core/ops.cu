@@ -278,6 +278,131 @@ __global__ void k_argmax_f32(const float* __restrict__ logits, int32_t* __restri
     }
 }
 
+// Single-pass argmax + top-2 margin + </think> logit + exact full-vocab Shannon entropy probe!
+// Writes out_ids[m] = argmax, and out_probe[m*4 + 0..3] = {top1_logit, top2_logit, think_end_logit, entropy_nats}.
+__global__ void k_argmax_think_probe_f32(
+    const float* __restrict__ logits,
+    int32_t* __restrict__ out_ids,
+    float* __restrict__ out_probe,
+    int vocab_size,
+    int think_end_id)
+{
+    const int m = blockIdx.x;
+    const float* row = logits + (size_t)m * vocab_size;
+    const int tid = threadIdx.x;
+
+    float best_v = -FLT_MAX;
+    float second_v = -FLT_MAX;
+    int32_t best_i = 0;
+    // Numerically stable online softmax + weighted-logit accumulation for exact entropy H = m + log(z) - vz/z
+    float lse_m = -FLT_MAX;
+    float lse_z = 0.0f;
+    float lse_vz = 0.0f;
+    for (int i = tid; i < vocab_size; i += blockDim.x) {
+        float v = row[i];
+        if (v > best_v) {
+            second_v = best_v;
+            best_v = v;
+            best_i = i;
+        } else if (v > second_v) {
+            second_v = v;
+        }
+        if (v > lse_m) {
+            float s = (lse_m > -1e30f && (lse_m - v) > -24.0f) ? expf(lse_m - v) : 0.0f;
+            lse_z = lse_z * s + 1.0f;
+            lse_vz = lse_vz * s + v;
+            lse_m = v;
+        } else if ((v - lse_m) > -20.0f) {
+            float e = expf(v - lse_m);
+            lse_z += e;
+            lse_vz += v * e;
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov1 = __shfl_xor_sync(0xffffffff, best_v, off);
+        float ov2 = __shfl_xor_sync(0xffffffff, second_v, off);
+        int32_t oi = __shfl_xor_sync(0xffffffff, best_i, off);
+        if (ov1 > best_v || (ov1 == best_v && oi < best_i)) {
+            second_v = fmaxf(best_v, ov2);
+            best_v = ov1;
+            best_i = oi;
+        } else {
+            second_v = fmaxf(second_v, ov1);
+        }
+        float om = __shfl_xor_sync(0xffffffff, lse_m, off);
+        float oz = __shfl_xor_sync(0xffffffff, lse_z, off);
+        float ovz = __shfl_xor_sync(0xffffffff, lse_vz, off);
+        float nm = fmaxf(lse_m, om);
+        float s1 = (lse_m > -1e30f && (lse_m - nm) > -24.0f) ? expf(lse_m - nm) : 0.0f;
+        float s2 = (om > -1e30f && (om - nm) > -24.0f) ? expf(om - nm) : 0.0f;
+        lse_z = lse_z * s1 + oz * s2;
+        lse_vz = lse_vz * s1 + ovz * s2;
+        lse_m = nm;
+    }
+
+    __shared__ float sv1[32];
+    __shared__ float sv2[32];
+    __shared__ int32_t si[32];
+    __shared__ float sm[32];
+    __shared__ float sz[32];
+    __shared__ float svz[32];
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    if (lane == 0) {
+        sv1[warp] = best_v;
+        sv2[warp] = second_v;
+        si[warp] = best_i;
+        sm[warp] = lse_m;
+        sz[warp] = lse_z;
+        svz[warp] = lse_vz;
+    }
+    __syncthreads();
+
+    if (warp == 0) {
+        int nw = blockDim.x >> 5;
+        best_v = (lane < nw) ? sv1[lane] : -FLT_MAX;
+        second_v = (lane < nw) ? sv2[lane] : -FLT_MAX;
+        best_i = (lane < nw) ? si[lane] : 0;
+        lse_m = (lane < nw) ? sm[lane] : -FLT_MAX;
+        lse_z = (lane < nw) ? sz[lane] : 0.0f;
+        lse_vz = (lane < nw) ? svz[lane] : 0.0f;
+#pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            float ov1 = __shfl_xor_sync(0xffffffff, best_v, off);
+            float ov2 = __shfl_xor_sync(0xffffffff, second_v, off);
+            int32_t oi = __shfl_xor_sync(0xffffffff, best_i, off);
+            if (ov1 > best_v || (ov1 == best_v && oi < best_i)) {
+                second_v = fmaxf(best_v, ov2);
+                best_v = ov1;
+                best_i = oi;
+            } else {
+                second_v = fmaxf(second_v, ov1);
+            }
+            float om = __shfl_xor_sync(0xffffffff, lse_m, off);
+            float oz = __shfl_xor_sync(0xffffffff, lse_z, off);
+            float ovz = __shfl_xor_sync(0xffffffff, lse_vz, off);
+            float nm = fmaxf(lse_m, om);
+            float s1 = (lse_m > -1e30f && (lse_m - nm) > -24.0f) ? expf(lse_m - nm) : 0.0f;
+            float s2 = (om > -1e30f && (om - nm) > -24.0f) ? expf(om - nm) : 0.0f;
+            lse_z = lse_z * s1 + oz * s2;
+            lse_vz = lse_vz * s1 + ovz * s2;
+            lse_m = nm;
+        }
+        if (lane == 0) {
+            float z_safe = fmaxf(lse_z, 1e-30f);
+            float ent = lse_m + logf(z_safe) - (lse_vz / z_safe);
+            if (!(ent > 0.0f)) ent = 0.0f;
+            out_ids[m] = best_i;
+            out_probe[m * 4 + 0] = best_v;
+            out_probe[m * 4 + 1] = second_v;
+            out_probe[m * 4 + 2] = (think_end_id >= 0 && think_end_id < vocab_size) ? row[think_end_id] : -FLT_MAX;
+            out_probe[m * 4 + 3] = ent;
+        }
+    }
+}
+
 extern "C" {
 
 int orlm_quantize_q8_1(orlm_cuda_ctx_t* ctx, const float* x_f32, void* x_q8_1, int M, int K) {
@@ -344,6 +469,17 @@ int orlm_mtp_concat_norm(
 
 int orlm_argmax_f32(orlm_cuda_ctx_t* ctx, const float* logits, int32_t* out_ids_dev, int M, int vocab_size) {
     k_argmax_f32<<<M, 1024, 0, ctx->compute_stream>>>(logits, out_ids_dev, vocab_size);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_argmax_think_probe_f32(
+    orlm_cuda_ctx_t* ctx,
+    const float* logits,
+    int32_t* out_ids_dev,
+    float* out_probe_dev,
+    int M, int vocab_size, int think_end_id)
+{
+    k_argmax_think_probe_f32<<<M, 1024, 0, ctx->compute_stream>>>(logits, out_ids_dev, out_probe_dev, vocab_size, think_end_id);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 

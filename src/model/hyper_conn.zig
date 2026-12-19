@@ -5,6 +5,16 @@ const recurrent_slot = @import("../cache/recurrent_slot.zig");
 const types = @import("types.zig");
 const ops = @import("ops.zig");
 
+fn canUseFusedHcMix(hc: types.HyperConnWeights, hc_count: i32, hc_low: i32, n_embd: i32, is_prefill: bool) bool {
+    if (is_prefill or hc_count != 4 or hc_low != 256 or (n_embd & 127) != 0) return false;
+    if (hc.inject) |inj| {
+        if (inj.qtype != cuda.c.ORLM_TYPE_BF16) return false;
+    }
+    const both_bf16 = (hc.down.qtype == cuda.c.ORLM_TYPE_BF16 and hc.up.qtype == cuda.c.ORLM_TYPE_BF16);
+    const both_fp8 = (hc.down.qtype == cuda.c.ORLM_TYPE_FP8_B128 and hc.up.qtype == cuda.c.ORLM_TYPE_FP8_B128);
+    return both_bf16 or both_fp8;
+}
+
 pub fn hcMix(
     self: *const types.Engine,
     st: *types.GpuStage,
@@ -20,7 +30,6 @@ pub fn hcMix(
     const hc_count: i32 = @intCast(self.cfg.hc_count);
     const n_embd: i32 = @intCast(self.cfg.embedding_length);
     const hc_low: i32 = @intCast(self.cfg.hc_lowrank);
-    const hc_dim: i32 = @intCast(gguf.hcDim(self.cfg));
     const eps = self.cfg.rms_eps;
 
     if (!skip_norm) {
@@ -37,31 +46,27 @@ pub fn hcMix(
         ));
     }
 
-    if (!is_prefill and hc.down.qtype == cuda.c.ORLM_TYPE_BF16 and hc.up.qtype == cuda.c.ORLM_TYPE_BF16 and hc_count == 4 and hc_low == 256) {
+    if (canUseFusedHcMix(hc, hc_count, hc_low, n_embd, is_prefill)) {
         const w_inj: ?[*]const u16 = if (hc.inject) |inj| @ptrCast(@alignCast(inj.ptr)) else null;
         const out_inj: ?[*]f32 = if (hc.inject != null) st.d_hc_inject else null;
-        try cuda.check(cuda.c.orlm_hc_down_silu_inject(
+        const is_fp8: c_int = if (hc.down.qtype == cuda.c.ORLM_TYPE_FP8_B128) 1 else 0;
+        try cuda.check(cuda.c.orlm_hc_mix_wmma_v2(
             st.cuda_ctx,
-            @ptrCast(@alignCast(hc.down.ptr)),
+            hc.down.ptr,
+            hc.down.scales_ptr,
             w_inj,
+            hc.up.ptr,
+            hc.up.scales_ptr,
             h_norm_out,
+            st.d_hc_mid,
             st.d_hc_low,
             out_inj,
-            M,
-            hc_low,
-            hc_count,
-            hc_dim,
-        ));
-        try cuda.check(cuda.c.orlm_hc_up_gate_reduce(
-            st.cuda_ctx,
-            @ptrCast(@alignCast(hc.up.ptr)),
-            st.d_hc_low,
-            h_norm_out,
             sub_f32,
             M,
             hc_count,
             n_embd,
             hc_low,
+            is_fp8,
         ));
         return;
     }
@@ -114,7 +119,7 @@ pub fn hcCombine(
     const n_embd: i32 = @intCast(self.cfg.embedding_length);
     const hc_low: i32 = @intCast(self.cfg.hc_lowrank);
     const hc_dim: usize = gguf.hcDim(self.cfg);
-    const used_fused_mix = (!is_prefill and hc.down.qtype == cuda.c.ORLM_TYPE_BF16 and hc.up.qtype == cuda.c.ORLM_TYPE_BF16 and hc_count == 4 and hc_low == 256);
+    const used_fused_mix = canUseFusedHcMix(hc, hc_count, hc_low, n_embd, is_prefill);
 
     var inj_logits: [*]const f32 = st.d_hc_low;
     if (used_fused_mix) {
@@ -144,6 +149,36 @@ pub fn hcCombine(
     }
 }
 
+pub fn hcCombineScaled(
+    self: *const types.Engine,
+    st: *types.GpuStage,
+    hc: types.HyperConnWeights,
+    h_inout: [*]f32,
+    block_out: [*]const f32,
+    h_norm: [*]const f32,
+    stream_scale: [*]const f32,
+    M: i32,
+    is_prefill: bool,
+) !void {
+    const hc_count: i32 = @intCast(self.cfg.hc_count);
+    const n_embd: i32 = @intCast(self.cfg.embedding_length);
+    const hc_dim: usize = gguf.hcDim(self.cfg);
+    const hc_low: i32 = @intCast(self.cfg.hc_lowrank);
+    const inject = hc.inject.?;
+    const used_fused_mix = canUseFusedHcMix(hc, hc_count, hc_low, n_embd, is_prefill);
+
+    var inj_logits: [*]const f32 = st.d_hc_low;
+    if (used_fused_mix) {
+        inj_logits = st.d_hc_inject;
+    } else if (is_prefill) {
+        try cuda.check(cuda.c.orlm_f32_to_f16(st.cuda_ctx, h_norm, st.d_x_f16, @as(usize, @intCast(M)) * hc_dim));
+        try ops.linearPrefillSync(st, inject, st.d_x_f16, st.d_hc_low, M, 0);
+    } else {
+        try ops.linearDecode(st, inject, null, h_norm, st.d_hc_low, M, 0);
+    }
+    try cuda.check(cuda.c.orlm_loop_hc_combine_scaled(st.cuda_ctx, h_inout, block_out, inj_logits, stream_scale, M, hc_count, n_embd));
+}
+
 pub fn runPleLayerGpu(
     self: *types.Engine,
     st: *types.GpuStage,
@@ -152,7 +187,7 @@ pub fn runPleLayerGpu(
     is_prefill: bool,
     save_pending: i32,
 ) !void {
-    const ple = &self.ple;
+    const ple = if (st.tp_weights) |*tw| &tw.ple else &self.ple;
     const hc_count: i32 = @intCast(self.cfg.hc_count);
     const n_embd: i32 = @intCast(self.cfg.embedding_length);
     const hc_dim: usize = gguf.hcDim(self.cfg);
@@ -194,17 +229,14 @@ pub fn runPleLayerGpu(
     // Gated value -> st.d_hc_mid [M, hc_dim]
     try cuda.check(cuda.c.orlm_ple_gate_value(st.cuda_ctx, st.d_ple_key, st.d_ple_qnorm, st.d_ple_val, st.d_hc_mid, M, hc_count, n_embd));
 
-    // Grouped GemmaRMSNorm on gated_val -> st.d_ple_gv_norm [M, hc_dim]
-    try cuda.check(cuda.c.orlm_grouped_rmsnorm(st.cuda_ctx, st.d_hc_mid, ple.norm_conv, st.d_ple_gv_norm, null, M, hc_count, n_embd, eps));
-
-    if (save_pending != 0) {
-        try cuda.d2d(st.cuda_ctx, @ptrCast(slot.ple_conv_bak.?), @ptrCast(recurrent_slot.pleConvPtrSlot(slot, slot_idx)), slot.ple_conv_bytes);
-        try cuda.d2d(st.cuda_ctx, @ptrCast(slot.ple_conv_save.?), @ptrCast(st.d_ple_gv_norm), @as(usize, @intCast(M)) * hc_dim * @sizeOf(f32));
-    }
+    // Zero-copy speculative save: write norm directly to ple_conv_save when save_pending!=0;
+    // update_state=0 leaves ple_conv untouched so commit updates it in-place!
+    const gv_dst: [*]f32 = if (save_pending != 0) slot.ple_conv_save.? else st.d_ple_gv_norm;
+    try cuda.check(cuda.c.orlm_grouped_rmsnorm(st.cuda_ctx, st.d_hc_mid, ple.norm_conv, gv_dst, null, M, hc_count, n_embd, eps));
 
     try cuda.check(cuda.c.orlm_ple_dilated_conv1d_silu_add(
         st.cuda_ctx,
-        st.d_ple_gv_norm,
+        gv_dst,
         st.d_hc_mid,
         ple.conv1d,
         recurrent_slot.pleConvPtrSlot(slot, slot_idx),

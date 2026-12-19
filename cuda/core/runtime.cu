@@ -34,6 +34,8 @@ orlm_cuda_ctx_t* orlm_cuda_init(int device_id) {
     if (cublasSetStream(ctx->cublas, ctx->compute_stream) != CUBLAS_STATUS_SUCCESS) goto fail;
     // Enable Volta FP16 Tensor Cores (125 TFLOPS on V100 sm_70!)
     cublasSetMathMode(ctx->cublas, CUBLAS_TENSOR_OP_MATH);
+    if (cudaMalloc(&ctx->d_sync_counters, (size_t)ORLM_CTX_SYNC_CNT_ELEMS * sizeof(unsigned int)) != cudaSuccess) goto fail;
+    if (cudaMemset(ctx->d_sync_counters, 0, (size_t)ORLM_CTX_SYNC_CNT_ELEMS * sizeof(unsigned int)) != cudaSuccess) goto fail;
 
     return ctx;
 
@@ -49,6 +51,7 @@ void orlm_cuda_bind_thread(orlm_cuda_ctx_t* ctx) {
 void orlm_cuda_destroy(orlm_cuda_ctx_t* ctx) {
     if (!ctx) return;
     cudaSetDevice(ctx->device_id);
+    if (ctx->d_sync_counters) cudaFree(ctx->d_sync_counters);
     if (ctx->p2p_bounce_host) cudaFreeHost(ctx->p2p_bounce_host);
     if (ctx->cublas) cublasDestroy(ctx->cublas);
     for (int i = 0; i < 2; ++i) {

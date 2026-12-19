@@ -7,14 +7,35 @@ const recurrent_slot = @import("../cache/recurrent_slot.zig");
 const salt_cache = @import("../cache/salt/root.zig");
 const sampler = @import("../sampling/sampler.zig");
 const adaptive_mtp = @import("../sampling/adaptive_mtp.zig");
+const think_suppressor = @import("../sampling/think_suppressor.zig");
+const loop_trigger = @import("../sampling/loop_trigger.zig");
+const context_review = @import("../sampling/context_review.zig");
+const tokenizer = @import("../text/tokenizer.zig");
+const loop_block = @import("loop_block.zig");
+const global_loop_mod = @import("global_loop.zig");
+const tp_plan = @import("tp_plan.zig");
+const vision_mod = @import("../vision/root.zig");
+const dynareason_bank = @import("dynareason_bank.zig");
+const dynareason_gen = @import("dynareason_gen.zig");
 
 pub const MAX_PREFILL_CHUNK: usize = 1024;
-pub const MAX_MTP_DRAFT: usize = 5;
-pub const MAX_VERIFY_M: usize = 1 + MAX_MTP_DRAFT; // 6
+pub const MAX_MTP_DRAFT: usize = 8;
+pub const MAX_VERIFY_M: usize = 1 + MAX_MTP_DRAFT; // 9
 pub const MAX_BATCH: usize = 6;
 pub const MAX_PAGES_PER_CTX: usize = 24576; // 393,216 tokens
 pub const MAX_GRAPH_POS: usize = 262144; // QSA graph FIXED_STRIDE (65536) * 4
 pub const MAX_GPUS: usize = 4;
+pub const SHORT_ATTN_MAX_POS: usize = 160;
+pub const VERIFY_PROBE_OFF: usize = 256;
+pub const VERIFY_DRAFT_OFF: usize = 512;
+pub const VERIFY_PINNED_BYTES: usize = 1024;
+
+pub fn attnTier(cfg: gguf.ModelConfig, end_pos: usize) usize {
+    if (gguf.hasQsa(cfg) and (end_pos / cfg.indexer_compress_ratio > cfg.indexer_budget / cfg.indexer_compress_ratio)) {
+        return 2;
+    }
+    return if (end_pos <= SHORT_ATTN_MAX_POS) 0 else 1;
+}
 
 pub const GpuTensor = struct {
     ptr: *anyopaque,
@@ -140,6 +161,10 @@ pub const GenerateStats = struct {
     cached_tokens: usize = 0,
     prefill_tokens: usize = 0,
     generated_tokens: usize = 0,
+    vision_tokens: usize = 0,
+    vision_encode_ms: f64 = 0.0,
+    vision_cache_hits: usize = 0,
+    vision_cache_misses: usize = 0,
     prefill_ms: f64 = 0.0,
     decode_ms: f64 = 0.0,
     evict_restore_ms: f64 = 0.0,
@@ -150,6 +175,35 @@ pub const GenerateStats = struct {
     salt_evicted_other: bool = false,
     salt_restored_from_host: bool = false,
     salt_restored_from_disk: bool = false,
+    think_tokens: usize = 0,
+    think_suppressed: bool = false,
+    think_suppress_reason: think_suppressor.SuppressReason = .none,
+    loop_triggered_tokens: usize = 0,
+    loop_total_tokens: usize = 0,
+    loop_k2_tokens: usize = 0,
+    loop_struct_tokens: usize = 0,
+    avg_token_margin: f64 = 0.0,
+    avg_token_entropy: f64 = 0.0,
+};
+
+pub const TpContext = struct {
+    comm: *cuda.TpComm,
+    mode: cuda.TpTransport,
+    max_elems: i32,
+    use_fp8_allreduce: bool = false,
+    d_probe_partial: [2]*cuda.VocabProbePartial,
+};
+
+pub const TpStageWeights = struct {
+    layers: []LayerWeights,
+    token_embd: ?GpuTensor = null,
+    output_norm: ?[*]const f32 = null,
+    trunk_hc_mixer: HyperConnWeights = .{},
+    output_lm_head: GpuTensor = undefined,
+    mtp_lm_head_q4: ?Int4G32Head = null,
+    ple: PleWeights = .{},
+    mtp: MtpWeights = .{},
+    global_loop: global_loop_mod.GlobalLoopWeights = .{},
 };
 
 pub const GpuStage = struct {
@@ -163,6 +217,11 @@ pub const GpuStage = struct {
     has_ple: bool,
     has_mtp: bool,
     is_last: bool,
+    tp_rank: usize = 0,
+    tp_world_size: usize = 1,
+    vocab_offset: i32 = 0,
+    local_vocab_size: i32 = 0,
+    tp_weights: ?TpStageWeights = null,
 
     // Weight VRAM slab on this GPU
     weights_dev: [*]u8,
@@ -220,6 +279,18 @@ pub const GpuStage = struct {
     d_qsa_q_f16: *anyopaque,
     d_qsa_top_blocks: [*]i32,
 
+    // GLM-5.4 Loop Transformer scratch (allocated on loop stage when loop.present or global_loop.present)
+    d_loop_h0: [*]f32,
+    d_loop_h1: [*]f32,
+    d_loop_diff: [*]f32,
+    d_loop_low_b: [*]f32,
+    d_loop_lora_mid: [*]f32,
+    d_loop_qsa_top_blocks: [*]i32,
+    // Round-2 Sparse Global Review saved Pass-1 hidden rows [MAX_VERIFY_M, hc_dim] + graph input [hc_dim]
+    d_global_h20_batch: [*]f32,
+    d_global_h40_batch: [*]f32,
+    d_global_h20_cur: [*]f32,
+
     // Qwen4 PLE scratch (non-empty on PLE stage)
     d_ple_embd: [*]f32,
     d_ple_embd_f16: *anyopaque,
@@ -240,6 +311,7 @@ pub const GpuStage = struct {
     d_mtp_concat_q8: *anyopaque,
     d_logits: [*]f32,
     d_argmax_out: [*]i32,
+    d_think_probe: [*]f32,
     d_mtp_draft_ids: [*]i32,
 
     // Shared workspaces
@@ -248,25 +320,57 @@ pub const GpuStage = struct {
     d_gdn_ws_bytes: usize,
     d_deq_f16: [2]*anyopaque,
     d_tmp_qkv_save: [*]f32,
+    // Multimodal chunk M-RoPE coordinates [MAX_PREFILL_CHUNK] & vision scatter staging [MAX_PREFILL_CHUNK * n_embd]
+    d_mrope_t: [*]i32,
+    d_mrope_h: [*]i32,
+    d_mrope_w: [*]i32,
+    d_vis_chunk_f16: [*]u16,
 
     // CUDA Graph dynamic step parameters & cached execution graphs
     // [0]=pos_start, [1]=gdn_n_replay, [2]=mtp_draft_pos, [3]=mtp_ext_pos
     d_step_params: [*]i32,
-    // Pinned host staging: [0..3] step params + [4..15] pinned ext_toks staging
+    // Pinned host staging (32 i32s): [0..3] step params, [4..13] ext_toks, [15] think_end_id, [16] global_loop, [20..29] tok_ids
     h_step_params: [*]i32,
-    // Keyed by [M][gdn_pend_phase & 1][is_sparse][gdn_save_pending & 1]
-    trunk_graphs: [MAX_VERIFY_M + 1][2][2][2]?*cuda.CudaGraph = [_][2][2][2]?*cuda.CudaGraph{[_][2][2]?*cuda.CudaGraph{[_][2]?*cuda.CudaGraph{.{ null, null }} ** 2} ** 2} ** (MAX_VERIFY_M + 1),
-    // Last-stage MTP autoregressive draft loop graphs: [n_draft][mtp_is_sparse]
-    mtp_draft_graphs: [MAX_MTP_DRAFT + 1][2]?*cuda.CudaGraph = [_][2]?*cuda.CudaGraph{.{ null, null }} ** (MAX_MTP_DRAFT + 1),
-    // Last-stage MTP fused extend graphs: [n_committed][mtp_is_sparse]
-    mtp_extend_graphs: [MAX_VERIFY_M + 1][2]?*cuda.CudaGraph = [_][2]?*cuda.CudaGraph{.{ null, null }} ** (MAX_VERIFY_M + 1),
+    // Device + pinned-host staging for Batched CUDA Graph meta (pos[6], slot[6])
+    d_batch_meta: *cuda.c.orlm_batch_meta_t,
+    h_batch_meta: *cuda.c.orlm_batch_meta_t,
+    // Pinned host staging (1024B) for contiguous single-sync D2H: [0..] d_argmax_out, [+256..] d_think_probe, [+512..] d_mtp_draft_ids
+    h_verify_pinned: [*]u8,
+    // Cached think_end_id uploaded to d_step_params[15] (lazily H2D on change)
+    last_think_end_id: i32 = std.math.minInt(i32),
+    // Pre-PLE split graphs (Embed + HC widen + Layers [0..ple_layer_id)) for async dma_stream PLE overlap!
+    trunk_pre_ple_graphs: [MAX_VERIFY_M + 1][2][3][2]?*cuda.CudaGraph = [_][2][3][2]?*cuda.CudaGraph{[_][3][2]?*cuda.CudaGraph{[_][2]?*cuda.CudaGraph{.{ null, null }} ** 3} ** 2} ** (MAX_VERIFY_M + 1),
+    // Keyed by [M][gdn_pend_phase & 1][attn_tier: 0=short,1=long,2=sparse][gdn_save_pending & 1][fused_lm_head]
+    trunk_graphs: [MAX_VERIFY_M + 1][2][3][2][2]?*cuda.CudaGraph = [_][2][3][2][2]?*cuda.CudaGraph{[_][3][2][2]?*cuda.CudaGraph{[_][2][2]?*cuda.CudaGraph{[_][2]?*cuda.CudaGraph{.{ null, null }} ** 2} ** 3} ** 2} ** (MAX_VERIFY_M + 1),
+    // Last-stage MTP autoregressive draft loop graphs: [n_draft][attn_tier: 0=short,1=long,2=sparse]
+    mtp_draft_graphs: [MAX_MTP_DRAFT + 1][3]?*cuda.CudaGraph = [_][3]?*cuda.CudaGraph{.{ null, null, null }} ** (MAX_MTP_DRAFT + 1),
+    // Last-stage MTP fused extend graphs: [n_committed][attn_tier: 0=short,1=long,2=sparse]
+    mtp_extend_graphs: [MAX_VERIFY_M + 1][3]?*cuda.CudaGraph = [_][3]?*cuda.CudaGraph{.{ null, null, null }} ** (MAX_VERIFY_M + 1),
     // Per-stage speculative state commit graphs: [n_committed]
     commit_graphs: [MAX_VERIFY_M + 1]?*cuda.CudaGraph = .{null} ** (MAX_VERIFY_M + 1),
+    // Round-2 Read-Only Global Review 1-iter CUDA Graphs: [slot_idx][is_sparse]
+    global_review_graphs: [MAX_BATCH][2]?*cuda.CudaGraph = [_][2]?*cuda.CudaGraph{.{ null, null }} ** MAX_BATCH,
+    // Batched Decode CUDA Graphs: [B: 0..MAX_BATCH][attn_tier: 0..2] (pre-PLE) and [B][tier][fused_argmax: 0..1]
+    batch_pre_ple_graphs: [MAX_BATCH + 1][3]?*cuda.CudaGraph = [_][3]?*cuda.CudaGraph{.{ null, null, null }} ** (MAX_BATCH + 1),
+    batch_graphs: [MAX_BATCH + 1][3][2]?*cuda.CudaGraph = [_][3][2]?*cuda.CudaGraph{[_][2]?*cuda.CudaGraph{.{ null, null }} ** 3} ** (MAX_BATCH + 1),
+};
+
+pub const ActiveVisionPrefill = struct {
+    spans: []const vision_mod.VisionSpan,
+    embeds_f16: []const []const u16,
+    pos_t: []const i32,
+    pos_h: []const i32,
+    pos_w: []const i32,
+    mrope_section: [3]i32,
 };
 
 pub const Engine = struct {
     allocator: std.mem.Allocator,
     cfg: gguf.ModelConfig,
+    local_cfg: gguf.ModelConfig = undefined,
+    parallel_mode: tp_plan.ParallelMode = .pp,
+    tp_allreduce_mode: cuda.TpTransport = cuda.c.ORLM_TP_AUTO,
+    tp_ctx: ?TpContext = null,
     stages: []GpuStage,
     gdn_head_grouped: c_int, // 0 = GGUF (h % H_k), 1 = Official Safetensors (h / (H_v/H_k))
     is_fp8_model: bool,
@@ -284,6 +388,13 @@ pub const Engine = struct {
     output_lm_head: GpuTensor, // on last stage (exact FP8/BF16 for target verification!)
     mtp_lm_head_q4: ?Int4G32Head = null, // Optional INT4-G32 copy for lossless 2.1x faster MTP drafting!
     ple: PleWeights = .{}, // Qwen4 PLE (on stage owning ple_layer_id)
+    loop: loop_block.LoopBlockWeights = .{}, // Optional Round-1 GLM-5.4 Loop FT block
+    global_loop: global_loop_mod.GlobalLoopWeights = .{}, // Optional Round-2 Read-Only Global Context Review Loop
+    vision: vision_mod.VisionWeights = .{}, // Optional Qwen3.8/Qwen4 native ViT weights on Stage 0
+    vision_cache: ?vision_mod.VisionEmbedCache = null, // Host-RAM LRU cache for merged vision embeddings
+    dynareason: ?*dynareason_bank.DynareasonBank = null, // Optional external Hybrid Ontology-MoE dynamic bank
+    active_vision_prefill: ?ActiveVisionPrefill = null, // Non-null only during multimodal prefill chunks
+    active_rope_delta: i32 = 0, // Active context's scalar decode M-RoPE delta (0 for pure text)
     layers: []LayerWeights,
     mtp: MtpWeights,
 
@@ -298,17 +409,30 @@ pub const Engine = struct {
     adaptive_mtp_enabled: bool = true,
     use_cuda_graph: bool = true,
     max_batch: usize = 4,
+    think_suppress_default: bool = false,
+    think_budget_default: usize = 0,
+    think_early_gap_default: f32 = 3.6,
+    loop_trigger_default: loop_trigger.LoopTriggerConfig = .{},
+    ctx_review_default: context_review.ContextReviewConfig = .{},
+    clean_kv_audit_default: bool = false,
+    deterministic_moe: bool = false,
+    last_trunk_fused: bool = false,
+    last_batch_fused: bool = false,
 
     prof_enabled: bool = false,
+    prof_in_mtp: bool = false,
+    prof_json_path: ?[]const u8 = null,
     prof_steps: usize = 0,
     prof_us_embed: i64 = 0,
     prof_us_ple_cpu: i64 = 0,
+    prof_us_ple_wait: i64 = 0,
     prof_us_ple_gpu: i64 = 0,
     prof_us_hc: i64 = 0,
     prof_us_gdn_proj: i64 = 0,
     prof_us_gdn_core: i64 = 0,
     prof_us_attn_proj: i64 = 0,
     prof_us_attn_core: i64 = 0,
+    prof_us_ffn: i64 = 0,
     prof_us_moe_router: i64 = 0,
     prof_us_moe_fp8: i64 = 0,
     prof_us_moe_shared: i64 = 0,
@@ -318,7 +442,16 @@ pub const Engine = struct {
     prof_us_mtp_extend: i64 = 0,
     prof_us_commit: i64 = 0,
     prof_us_argmax: i64 = 0,
+    prof_us_d2h_sync: i64 = 0,
+    prof_moe_calls: usize = 0,
+    prof_moe_n_uniq_sum: usize = 0,
+    prof_moe_c1_sum: usize = 0,
+    prof_moe_c2_sum: usize = 0,
+    prof_moe_c3p_sum: usize = 0,
 };
+
+pub const Fp8DenseMode = enum { off, safe, all };
+pub const MtpDraftQuant = enum { bf16, fp8, int4 };
 
 pub const InitOptions = struct {
     device_id: i32 = 0,
@@ -328,16 +461,47 @@ pub const InitOptions = struct {
     max_contexts: usize = 10,
     spill_dir: []const u8 = "/opt/orlm/spill",
     enable_mtp: bool = true,
-    mtp_draft_n: usize = 3, // 1..MAX_MTP_DRAFT (default 3; up to 5 supported!)
+    mtp_draft_n: usize = 3, // 1..MAX_MTP_DRAFT (default 3; up to 8 supported!)
     adaptive_mtp: bool = true,
     use_cuda_graph: bool = true,
-    max_batch: usize = 4, // 1..MAX_BATCH concurrent continuous-batching slots!
+    max_batch: usize = 4,
+    think_suppress_default: bool = false,
+    think_budget_default: usize = 0,
+    think_early_gap_default: f32 = 3.6,
+    loop_trigger_default: loop_trigger.LoopTriggerConfig = .{},
+    ctx_review_default: context_review.ContextReviewConfig = .{},
+    clean_kv_audit_default: bool = false, // 1..MAX_BATCH concurrent continuous-batching slots!
     fp8_lm_head: bool = true,
     fp8_dense: bool = false,
+    fp8_dense_mode: Fp8DenseMode = .off,
+    mtp_draft_quant: MtpDraftQuant = .int4,
     shared_salt_store: ?*salt_cache.SharedSaltStore = null,
     model_id: ?[]const u8 = null,
     owns_cuda_ctxs: bool = true,
     owns_ple_shards: bool = true,
+    think_suppress: bool = false,
+    think_budget: usize = 0,
+    think_early_gap: f32 = 3.6,
+    loop_weights_path: ?[]const u8 = null,
+    global_loop_weights_path: ?[]const u8 = null,
+    loop_trigger_cfg: loop_trigger.LoopTriggerConfig = .{},
+    ctx_review_cfg: context_review.ContextReviewConfig = .{},
+    clean_kv_audit: bool = false,
+    deterministic_moe: bool = false,
+    stage0_end_override: usize = 0,
+    profile_enabled: bool = false,
+    profile_json_path: ?[]const u8 = null,
+    parallel_mode: tp_plan.ParallelMode = .pp,
+    tp_allreduce_mode: cuda.TpTransport = cuda.c.ORLM_TP_AUTO,
+    disable_vision: bool = false,
+    mm_cache_mb: usize = 512,
+    dynareason_hooks_path: ?[]const u8 = null,
+    dynareason_dkw_path: ?[]const u8 = null,
+    dynareason_watch_dir: ?[]const u8 = null,
+    dynareason_session_policy: dynareason_gen.SessionKbPolicy = .sticky,
+    dynareason_top_k: u32 = 2,
+    dynareason_abstain_threshold: f32 = 0.0,
+    dynareason_fact_gate_floor: f32 = 0.0,
 };
 
 pub const StageRange = struct {
@@ -363,17 +527,23 @@ pub const ActiveSeq = struct {
     cur_pos: usize = 0,
     cur_tok: i32 = 0,
     t_dec0: i64 = 0,
+    last_mtp_step_us: i64 = 0,
     mtp_active: bool = false,
     pending_replay_n: i32 = 0,
     gdn_pend_phase: usize = 0,
     have_prefetched_draft0: bool = false,
     prefetched_draft0: i32 = 0,
     mtp_ctrl: adaptive_mtp.AdaptiveMtpController,
+    think_state: think_suppressor.ThinkState = .{},
+    loop_trigger_state: loop_trigger.LoopTriggerState = .{},
+    ctx_review_state: context_review.ContextReviewState = .{},
+    tok_opt: ?*const tokenizer.Tokenizer = null,
     stats: GenerateStats = .{},
     finished: bool = false,
     on_token_ctx: ?*anyopaque = null,
     on_token_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool = null,
     out_tokens: *std.ArrayList(i32),
+    pinned_gen: ?*dynareason_gen.ExpertGeneration = null,
 };
 
 pub fn stopsSlice(seq: *const ActiveSeq) []const i32 {

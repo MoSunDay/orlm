@@ -142,8 +142,10 @@ __global__ void k_qsa_copy_ring_then_update(
     const int d = threadIdx.x; // 0..127
     if (d >= 128) return;
     const int pos0 = pos_dev ? (*pos_dev + pos_start) : pos_start;
-    for (int r = 0; r < compress_ratio; ++r) {
-        ring_dst[(size_t)r * 128 + d] = ring_bak[(size_t)r * 128 + d];
+    if (ring_bak != ring_dst) {
+        for (int r = 0; r < compress_ratio; ++r) {
+            ring_dst[(size_t)r * 128 + d] = ring_bak[(size_t)r * 128 + d];
+        }
     }
     const int start_m = (n_acc > compress_ratio) ? (n_acc - compress_ratio) : 0;
     for (int m = start_m; m < n_acc; ++m) {
@@ -393,6 +395,23 @@ int orlm_qsa_index_prep_compress(
     if (update_ring) {
         k_qsa_update_ring<<<1, 128, 0, s>>>(qk_raw, pending_ring_f32, pos_start, pos_dev, M, k_stride, k_off, compress_ratio);
     }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_qsa_prep_q_only(
+    orlm_cuda_ctx_t* ctx,
+    const float* qk_raw,
+    const float* q_norm_w,
+    void* q_idx_f16,
+    int M, int pos_start, const int32_t* pos_dev,
+    int n_idx_heads, int idx_head_dim, int n_rot,
+    float freq_base, float eps)
+{
+    (void)idx_head_dim;
+    dim3 grid(n_idx_heads, M);
+    k_qsa_prep_q<<<grid, 128, 0, ctx->compute_stream>>>(
+        qk_raw, q_norm_w, (half*)q_idx_f16, pos_start, pos_dev,
+        n_idx_heads, n_rot, freq_base, eps);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 

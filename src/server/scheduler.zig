@@ -1,14 +1,17 @@
 const std = @import("std");
 const model = @import("../model/root.zig");
+const vision_mod = @import("../vision/root.zig");
 const sampler = @import("../sampling/sampler.zig");
 const metrics = @import("metrics.zig");
 const batch_policy = @import("batch_policy.zig");
 const model_pool = @import("model_pool.zig");
 const handlers = @import("handlers.zig");
+const dynareason_handlers = @import("dynareason_handlers.zig");
 
 pub const BatchRequest = struct {
     model_idx: usize,
     prompt_ids: []const i32,
+    images: []const vision_mod.ImageInput = &.{},
     salt: ?[]const u8,
     sp: sampler.SamplingParams,
     stops: []const i32,
@@ -23,6 +26,10 @@ pub const BatchRequest = struct {
     err: ?anyerror = null,
     stats: model.GenerateStats = .{},
     model_switch_ms: f64 = 0.0,
+    pinned_gen: ?*model.dynareason_gen.ExpertGeneration = null,
+    kb_policy_override: ?model.dynareason_gen.SessionKbPolicy = null,
+    served_gen_id: u64 = 0,
+    served_kb_sha256: [64]u8 = .{'0'} ** 64,
 };
 
 pub const AdminAction = enum {
@@ -78,12 +85,20 @@ pub fn pushStreamToken(raw: ?*anyopaque, tok_id: i32) bool {
 }
 
 pub fn finishRequest(req: *BatchRequest, stats: model.GenerateStats, err_opt: ?anyerror) void {
+    var gen_to_release: ?*model.dynareason_gen.ExpertGeneration = null;
     req.mu.lock();
+    if (req.pinned_gen) |pg| {
+        req.served_gen_id = pg.gen_id;
+        req.served_kb_sha256 = pg.kb_sha256;
+        gen_to_release = pg;
+        req.pinned_gen = null;
+    }
     req.stats = stats;
     req.err = err_opt;
     req.done = true;
     req.cond.signal();
     req.mu.unlock();
+    if (gen_to_release) |pg| model.dynareason_gen.releaseGen(pg);
 }
 
 fn finishAdmin(adm: *AdminRequest, switch_ms: f64, evicted: usize, err_opt: ?anyerror) void {
@@ -98,6 +113,9 @@ fn finishAdmin(adm: *AdminRequest, switch_ms: f64, evicted: usize, err_opt: ?any
 
 pub fn recordGenMetrics(srv: *Server, model_idx: usize, eng: *const model.Engine, endpoint: metrics.Endpoint, st: model.GenerateStats) void {
     model_pool.updateModelKvCounters(srv.pool, model_idx, eng);
+    if (st.vision_tokens > 0 or st.vision_cache_hits > 0 or st.vision_cache_misses > 0) {
+        metrics.recordVision(&srv.reg, st.vision_tokens, st.vision_encode_ms, st.vision_cache_hits, st.vision_cache_misses);
+    }
     metrics.recordRequest(&srv.reg, .{
         .endpoint = endpoint,
         .ok = true,
@@ -176,6 +194,7 @@ pub fn run(srv: *Server) !void {
         const th = try std.Thread.spawn(.{}, partitionSchedulerLoop, .{ srv, part });
         th.detach();
     }
+    dynareason_handlers.installSighupWatcher(srv);
 
     const addr = try std.net.Address.parseIp(srv.host, srv.port);
     var listener = try addr.listen(.{ .reuse_address = true, .kernel_backlog = 128 });
@@ -205,6 +224,17 @@ pub fn run(srv: *Server) !void {
 }
 
 pub fn submitRequest(srv: *Server, req: *BatchRequest) !void {
+    if (req.pinned_gen == null) {
+        if (srv.pool.models[req.model_idx].engine) |eng| {
+            if (eng.dynareason) |dr| {
+                req.pinned_gen = model.dynareason_gen.acquireActiveGen(dr.gen_mgr);
+            }
+        }
+    }
+    errdefer if (req.pinned_gen) |pg| {
+        req.pinned_gen = null;
+        model.dynareason_gen.releaseGen(pg);
+    };
     const part = &srv.partitions[srv.model_to_part[req.model_idx]];
     part.queue_mu.lock();
     defer part.queue_mu.unlock();
@@ -360,12 +390,16 @@ fn partitionSchedulerLoop(srv: *Server, part: *GpuPartition) void {
             var popped: ?*BatchRequest = null;
             var has_more_admissible = false;
             part.queue_mu.lock();
-            const defer_for_switch = (part.admin_pending.items.len > 0) or
+            const has_active_mm = (n_active > 0 and active_seqs[0].ctx.mrope_delta != 0);
+            const defer_for_switch = has_active_mm or (part.admin_pending.items.len > 0) or
                 (n_active > 0 and part.pending.items.len > 0 and part.pending.items[0].model_idx != active_model_idx);
             if (!defer_for_switch) {
                 var chosen_idx: ?usize = null;
                 for (part.pending.items, 0..) |cand, idx| {
                     if (cand.model_idx != active_model_idx) continue;
+                    if (n_active > 0 and cand.images.len > 0) continue;
+                    if (n_active > 0 and cand.pinned_gen != null and active_reqs[0].pinned_gen != null and
+                        cand.pinned_gen.?.gen_id != active_reqs[0].pinned_gen.?.gen_id) continue;
                     if (!batch_policy.saltConflictsWithActive(cand.salt, active_salts[0..n_active])) {
                         chosen_idx = idx;
                         break;
@@ -405,17 +439,21 @@ fn partitionSchedulerLoop(srv: *Server, part: *GpuPartition) void {
             const on_ctx: ?*anyopaque = if (req.stream_q != null) @ptrCast(req) else null;
             const on_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool = if (req.stream_q != null) pushStreamToken else null;
 
-            const seq_res = model.beginSeq(
+            const seq_res = model.beginSeqWithVisionAndGen(
                 eng,
                 req.prompt_ids,
+                req.images,
                 req.salt,
                 prefer_slot0,
                 allow_mtp,
                 req.sp,
                 req.stops,
+                active_entry.tok,
                 on_ctx,
                 on_fn,
                 req.out_tokens,
+                &req.pinned_gen,
+                req.kb_policy_override,
             );
             if (seq_res) |seq_val| {
                 var seq = seq_val;

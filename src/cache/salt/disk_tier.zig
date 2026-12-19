@@ -181,7 +181,7 @@ pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.Sa
     const has_mtp = (mgr.mtp_kv != null and ctx.mtp_pages.items.len > 0 and ctx.mtp_valid and slot_idx == 0);
     const rs_bytes = types.totalRsBytes(mgr);
     const main_bytes = n_pages * types.totalMainKvPageBytes(mgr);
-    const mtp_bytes = if (mgr.mtp_kv) |mkv| (if (has_mtp) n_pages * mkv.page_bytes else 0) else 0;
+    const mtp_bytes = if (has_mtp) n_pages * types.totalMtpKvPageBytes(mgr) else 0;
     const qsa_bytes = types.totalQsaBytes(mgr, n_blocks, has_mtp);
     const live_bytes = rs_bytes + main_bytes + mtp_bytes + qsa_bytes;
 
@@ -194,6 +194,8 @@ pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.Sa
             ctx.ckpt_token_len = 0;
         }
         ctx.tokens.clearRetainingCapacity();
+        ctx.vision_spans.clearRetainingCapacity();
+        ctx.mrope_delta = 0;
         ctx.location = .empty;
         return;
     }
@@ -217,10 +219,13 @@ pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.Sa
     for (mgr.stages) |st| {
         try streamPagesD2Disk(st.cuda_ctx, st.main_kv, ctx.main_pages.items, bptr, bcap, file);
     }
-    if (mgr.mtp_kv) |mkv| {
-        if (has_mtp) {
-            try streamPagesD2Disk(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file);
-        }
+    if (has_mtp) {
+        var any_m = false;
+        for (mgr.stages) |st| if (st.mtp_kv) |mkv| {
+            try streamPagesD2Disk(st.cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file);
+            any_m = true;
+        };
+        if (!any_m) if (mgr.mtp_kv) |mkv| try streamPagesD2Disk(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file);
     }
     for (mgr.stages) |st| {
         if (st.qsa_k_comp) |qk| {
@@ -231,12 +236,16 @@ pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.Sa
         }
     }
     if (has_mtp) {
-        if (mgr.mtp_qsa_k_comp) |mqk| {
+        var any_q = false;
+        for (mgr.stages) |st| if (st.mtp_qsa_k_comp) |mqk| {
             const layer_live = n_blocks * mqk.idx_head_dim * 2;
-            for (0..mqk.n_layers) |l| {
-                try streamRawD2Disk(mgr.mtp_cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), layer_live, bptr, bcap, file);
-            }
-        }
+            for (0..mqk.n_layers) |l| try streamRawD2Disk(st.cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), layer_live, bptr, bcap, file);
+            any_q = true;
+        };
+        if (!any_q) if (mgr.mtp_qsa_k_comp) |mqk| {
+            const layer_live = n_blocks * mqk.idx_head_dim * 2;
+            for (0..mqk.n_layers) |l| try streamRawD2Disk(mgr.mtp_cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), layer_live, bptr, bcap, file);
+        };
     }
 
     const ckpt_sz = ctx.ckpt_span.size;
@@ -273,21 +282,30 @@ pub fn evictGpuDirectToDiskLocked(mgr: *types.SaltContextManager, ctx: *types.Sa
 }
 
 /// Caller must hold `mgr.store.mu`.
-pub fn restoreFromDiskLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext, prompt_tokens: []const i32) !void {
+pub fn restoreFromDiskLocked(
+    mgr: *types.SaltContextManager,
+    ctx: *types.SaltContext,
+    prompt_tokens: []const i32,
+    incoming_spans: []const session.CachedVisionSpan,
+) !void {
     if (ctx.location != .disk_evicted) return;
     const store = mgr.store;
 
     const layout_ok = (ctx.layout_hash == 0 or ctx.layout_hash == mgr.layout_hash);
     const exact_match = layout_ok and (ctx.tokens.items.len > 0 and prompt_tokens.len > ctx.tokens.items.len and
-        std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]));
+        std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]) and
+        session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.tokens.items.len));
     const ckpt_match = layout_ok and (!exact_match and ctx.ckpt_token_len > 0 and ctx.disk_ckpt_size > 0 and
         prompt_tokens.len > ctx.ckpt_token_len and ctx.tokens.items.len >= ctx.ckpt_token_len and
-        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]));
+        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]) and
+        session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.ckpt_token_len));
 
     if (!exact_match and !ckpt_match) {
         deleteDiskFileLocked(store, ctx);
         ctx.ckpt_token_len = 0;
         ctx.tokens.clearRetainingCapacity();
+        ctx.vision_spans.clearRetainingCapacity();
+        ctx.mrope_delta = 0;
         const slot_idx = try types.allocRsSlot(mgr);
         errdefer types.freeRsSlot(mgr, slot_idx);
         try types.resetSlotRsZero(mgr, slot_idx);
@@ -337,13 +355,17 @@ pub fn restoreFromDiskLocked(mgr: *types.SaltContextManager, ctx: *types.SaltCon
             foff += ctx.host_num_pages * st.main_kv.page_bytes;
         }
     }
-    if (mgr.mtp_kv) |mkv| {
-        if (ctx.host_has_mtp) {
-            if (restore_mtp and ctx.mtp_pages.items.len > 0) {
-                try streamPagesDisk2Gpu(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file, foff);
-            }
+    if (ctx.host_has_mtp) {
+        var any_m = false;
+        for (mgr.stages) |st| if (st.mtp_kv) |mkv| {
+            if (restore_mtp and ctx.mtp_pages.items.len > 0) try streamPagesDisk2Gpu(st.cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file, foff);
             foff += ctx.host_num_pages * mkv.page_bytes;
-        }
+            any_m = true;
+        };
+        if (!any_m) if (mgr.mtp_kv) |mkv| {
+            if (restore_mtp and ctx.mtp_pages.items.len > 0) try streamPagesDisk2Gpu(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, bptr, bcap, file, foff);
+            foff += ctx.host_num_pages * mkv.page_bytes;
+        };
     }
     for (mgr.stages) |st| {
         if (st.qsa_k_comp) |qk| {
@@ -358,24 +380,33 @@ pub fn restoreFromDiskLocked(mgr: *types.SaltContextManager, ctx: *types.SaltCon
         }
     }
     if (ctx.host_has_mtp) {
-        if (mgr.mtp_qsa_k_comp) |mqk| {
+        var any_q = false;
+        for (mgr.stages) |st| if (st.mtp_qsa_k_comp) |mqk| {
             const stored_layer_bytes = ctx.host_num_qsa_blocks * mqk.idx_head_dim * 2;
             const live_layer_bytes = n_blocks * mqk.idx_head_dim * 2;
             for (0..mqk.n_layers) |l| {
-                if (restore_mtp and live_layer_bytes > 0) {
-                    try streamRawDisk2Gpu(mgr.mtp_cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), live_layer_bytes, bptr, bcap, file, foff);
-                }
+                if (restore_mtp and live_layer_bytes > 0) try streamRawDisk2Gpu(st.cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), live_layer_bytes, bptr, bcap, file, foff);
                 foff += stored_layer_bytes;
             }
-        }
+            any_q = true;
+        };
+        if (!any_q) if (mgr.mtp_qsa_k_comp) |mqk| {
+            const stored_layer_bytes = ctx.host_num_qsa_blocks * mqk.idx_head_dim * 2;
+            const live_layer_bytes = n_blocks * mqk.idx_head_dim * 2;
+            for (0..mqk.n_layers) |l| {
+                if (restore_mtp and live_layer_bytes > 0) try streamRawDisk2Gpu(mgr.mtp_cuda_ctx, @ptrCast(qsa_pool.layerPtr(mqk, l)), live_layer_bytes, bptr, bcap, file, foff);
+                foff += stored_layer_bytes;
+            }
+        };
     }
 
     const total_bytes = rs_bytes + n_pages * types.totalMainKvPageBytes(mgr) +
-        (if (mgr.mtp_kv) |mkv| (if (restore_mtp) n_pages * mkv.page_bytes else 0) else 0) +
+        (if (restore_mtp) n_pages * types.totalMtpKvPageBytes(mgr) else 0) +
         types.totalQsaBytes(mgr, n_blocks, restore_mtp);
 
     if (ckpt_match) {
         ctx.tokens.shrinkRetainingCapacity(ctx.ckpt_token_len);
+        session.trimVisionSpans(&ctx.vision_spans, ctx.ckpt_token_len);
     }
     deleteDiskFileLocked(store, ctx);
     ctx.ckpt_token_len = 0;

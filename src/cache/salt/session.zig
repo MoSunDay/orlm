@@ -10,6 +10,16 @@ pub const ContextLocation = enum {
     disk_evicted,
 };
 
+/// One visual token span bound to a content SHA-256 hash (`mm_hash`).
+/// Prevents silent KV corruption when two different images of the same resolution
+/// produce identical `<|image_pad|>` token IDs, while enabling 100% prefix reuse
+/// on multi-turn follow-ups for the same image.
+pub const CachedVisionSpan = struct {
+    start_pos: u32,
+    len: u32,
+    mm_hash: u64,
+};
+
 /// One model-scoped KV + Recurrent cache entry inside a cross-model SaltSession.
 pub const SaltContext = struct {
     salt: []u8,
@@ -18,6 +28,10 @@ pub const SaltContext = struct {
     location: ContextLocation = .empty,
     last_access_tick: u64 = 0,
     tokens: std.ArrayList(i32),
+    vision_spans: std.ArrayList(CachedVisionSpan),
+    mrope_delta: i32 = 0,
+    pinned_kb_sha256: [64]u8 = .{'0'} ** 64,
+    has_pinned_kb: bool = false,
 
     main_pages: std.ArrayList(i32),
     mtp_pages: std.ArrayList(i32),
@@ -197,6 +211,7 @@ pub fn freeContextLocked(store: *SharedSaltStore, ctx: *SaltContext) void {
     }
     deleteContextDiskFileLocked(store, ctx);
     ctx.tokens.deinit();
+    ctx.vision_spans.deinit();
     ctx.main_pages.deinit();
     ctx.mtp_pages.deinit();
     store.allocator.free(ctx.salt);
@@ -326,6 +341,7 @@ pub fn getOrCreateModelContextLocked(
         .salt = salt_copy,
         .model_id = model_copy,
         .tokens = std.ArrayList(i32).init(store.allocator),
+        .vision_spans = std.ArrayList(CachedVisionSpan).init(store.allocator),
         .main_pages = std.ArrayList(i32).init(store.allocator),
         .mtp_pages = std.ArrayList(i32).init(store.allocator),
     };
@@ -362,4 +378,56 @@ pub fn countModelContextsLocked(store: *const SharedSaltStore) usize {
         tot += sp.*.model_ctxs.count();
     }
     return tot;
+}
+
+/// Pure predicate verifying that all vision spans overlapping `[0 .. prefix_len)`
+/// match identically in `(start_pos, len, mm_hash)` between cached and incoming requests.
+/// Fast-path O(1) for pure-text requests (`cached.len == 0 and incoming.len == 0`).
+pub fn visionSpansMatchPrefix(
+    cached: []const CachedVisionSpan,
+    incoming: []const CachedVisionSpan,
+    prefix_len: usize,
+) bool {
+    if (cached.len == 0 and incoming.len == 0) return true;
+    var ci: usize = 0;
+    var ii: usize = 0;
+    while (ci < cached.len or ii < incoming.len) {
+        const c_in = (ci < cached.len) and (@as(usize, cached[ci].start_pos) < prefix_len);
+        const i_in = (ii < incoming.len) and (@as(usize, incoming[ii].start_pos) < prefix_len);
+        if (!c_in and !i_in) return true;
+        if (c_in != i_in) return false;
+        const cs = cached[ci];
+        const is = incoming[ii];
+        if (cs.start_pos != is.start_pos or cs.len != is.len or cs.mm_hash != is.mm_hash) return false;
+        // Reject partial overlap cut across the middle of an image span
+        if (@as(usize, cs.start_pos) + @as(usize, cs.len) > prefix_len) return false;
+        ci += 1;
+        ii += 1;
+    }
+    return true;
+}
+
+/// Drop any vision spans starting at or after `max_len` (used on checkpoint rollback).
+pub fn trimVisionSpans(spans: *std.ArrayList(CachedVisionSpan), max_len: usize) void {
+    var keep: usize = 0;
+    for (spans.items) |sp| {
+        if (@as(usize, sp.start_pos) + @as(usize, sp.len) <= max_len) {
+            spans.items[keep] = sp;
+            keep += 1;
+        }
+    }
+    spans.shrinkRetainingCapacity(keep);
+}
+
+/// Record the prompt's multimodal vision spans and M-RoPE decode delta on a SaltContext.
+pub fn setContextVisionMeta(
+    ctx: *SaltContext,
+    spans: []const CachedVisionSpan,
+    mrope_delta: i32,
+) !void {
+    ctx.vision_spans.clearRetainingCapacity();
+    if (spans.len > 0) {
+        try ctx.vision_spans.appendSlice(spans);
+    }
+    ctx.mrope_delta = mrope_delta;
 }

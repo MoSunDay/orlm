@@ -4,6 +4,9 @@ const tokenizer = @import("text/tokenizer.zig");
 const chat_template = @import("text/chat_template.zig");
 const sampler = @import("sampling/sampler.zig");
 const adaptive_mtp = @import("sampling/adaptive_mtp.zig");
+const think_suppressor = @import("sampling/think_suppressor.zig");
+const loop_trigger = @import("sampling/loop_trigger.zig");
+const context_review = @import("sampling/context_review.zig");
 const arena = @import("cache/salt/arena.zig");
 const salt_session = @import("cache/salt/session.zig");
 const salt_transcript = @import("cache/salt/transcript.zig");
@@ -483,4 +486,280 @@ test "model_pool resolves aliases, sticky auto routing via SharedSaltStore, and 
     try std.testing.expectEqualStrings("q38", server_http.extractModel(parsed.value.object).?);
     try std.testing.expectEqualStrings("s-9", server_http.extractSalt(parsed.value.object, "hdr-salt").?);
     try std.testing.expect(server_http.extractContinueSession(parsed.value.object));
+}
+
+test "think_suppressor exits early on meta-chatter, loops, and budget without hurting active derivation" {
+    const prompt_think = [_]i32{ 248045, 74455, 198, 248068 };
+
+    // 1. High-gap active math derivation should NOT be interrupted early
+    var st1 = think_suppressor.init(.{ .enabled = true, .max_think_tokens = 200 }, &prompt_think, 1024);
+    try std.testing.expect(st1.in_think);
+    for (0..30) |k| {
+        const tok = think_suppressor.observePieceForTest(&st1, @intCast(100 + k), " x + 1 = 2.", 9.5);
+        try std.testing.expectEqual(@as(i32, @intCast(100 + k)), tok);
+    }
+    try std.testing.expect(st1.in_think);
+    try std.testing.expect(!st1.suppressed);
+
+    // 2. Meta-chatter after min_think_tokens at sentence boundary exits cleanly
+    var st2 = think_suppressor.init(.{ .enabled = true, .min_think_tokens = 4, .max_think_tokens = 200 }, &prompt_think, 1024);
+    const meta_pieces = [_][]const u8{ "The", " user", " asked", " simple", " factual", " question", ".", " Answer", " in", " Chinese", "." };
+    var exited_meta = false;
+    for (meta_pieces, 0..) |p, k| {
+        const out = think_suppressor.observePieceForTest(&st2, @intCast(200 + k), p, 5.0);
+        if (out == 248069) {
+            exited_meta = true;
+            break;
+        }
+    }
+    try std.testing.expect(exited_meta);
+    try std.testing.expectEqual(think_suppressor.SuppressReason.meta_chatter_exit, st2.reason);
+
+    // 3. Exact 24-gram repetition loop breaks immediately (repeat >= limit)
+    var st3 = think_suppressor.init(.{ .enabled = true, .max_think_tokens = 200, .ngram_repeat_limit = 5 }, &prompt_think, 1024);
+    var broke_loop = false;
+    for (0..120) |k| {
+        const tid: i32 = @intCast(500 + (k % 24));
+        const out = think_suppressor.observePieceForTest(&st3, tid, " step", 12.0);
+        if (out == 248069) {
+            broke_loop = true;
+            break;
+        }
+    }
+    try std.testing.expect(broke_loop);
+    try std.testing.expectEqual(think_suppressor.SuppressReason.ngram_loop_break, st3.reason);
+
+    // 4. Hard budget guarantees answer reserve
+    var st4 = think_suppressor.init(.{ .enabled = true, .max_think_tokens = 12 }, &prompt_think, 256);
+    var hit_cap = false;
+    for (0..20) |k| {
+        const out = think_suppressor.observePieceForTest(&st4, @intCast(900 + k), " eq", 15.0);
+        if (out == 248069) {
+            hit_cap = true;
+            break;
+        }
+    }
+    try std.testing.expect(hit_cap);
+    try std.testing.expectEqual(think_suppressor.SuppressReason.hard_budget_cap, st4.reason);
+
+    // 5. Sampler penalties & HTTP extraction
+    var logits = [_]f32{ 2.0, -1.0, 5.0, 3.0 };
+    const hist = [_]i32{ 0, 1, 0 };
+    sampler.applyPenalties(&logits, &hist, .{ .presence_penalty = 0.5, .repetition_penalty = 2.0 });
+    try std.testing.expectApproxEqAbs(@as(f32, 0.5), logits[0], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, -2.5), logits[1], 1e-5);
+    try std.testing.expectApproxEqAbs(@as(f32, 5.0), logits[2], 1e-5);
+
+    // 6. GLM-5.4 Loop stage planner keeps [16..28) single-GPU on Stage 1
+    const r2 = stage_plan.computeStageRangesWithLoop(40, 2, true, true, 16, 28);
+    try std.testing.expectEqual(@as(usize, 0), r2[0].start);
+    try std.testing.expectEqual(@as(usize, 16), r2[0].end);
+    try std.testing.expectEqual(@as(usize, 16), r2[1].start);
+    try std.testing.expectEqual(@as(usize, 40), r2[1].end);
+}
+
+test "loop_trigger high-confidence skip, ambiguity/missing-path triggers, CPU entropy, and ratio guardrail" {
+    const peaked = [_]f32{ 20.0, 0.0, -5.0, -5.0 };
+    const p_peak = loop_trigger.computeProbeCpu(&peaked, 1);
+    try std.testing.expectApproxEqAbs(@as(f32, 20.0), p_peak.margin(), 1e-4);
+    try std.testing.expect(p_peak.entropy < 1e-4);
+
+    const split2 = [_]f32{ 10.0, 10.0, -30.0, -30.0 };
+    const p_split = loop_trigger.computeProbeCpu(&split2, 2);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), p_split.margin(), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, @log(@as(f32, 2.0))), p_split.entropy, 1e-4);
+
+    var st = loop_trigger.init(.{
+        .enabled = true,
+        .tau_margin = 1.6,
+        .tau_entropy = 0.55,
+        .tau_struct_margin = 3.2,
+        .tau_deep_margin = 0.45,
+        .max_k = 2,
+        .max_trigger_ratio = 0.25,
+        .min_tokens_for_cap = 20,
+        .struct_window_ent_min = 0.20,
+    });
+    const d_skip = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 12.0, .top2_logit = 6.0, .entropy = 0.02 }, 10, " the", true, 248069);
+    try std.testing.expectEqual(loop_trigger.TriggerKind.skip, d_skip.kind);
+    try std.testing.expectEqual(@as(u8, 0), d_skip.k_iters);
+
+    const d_k1 = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 8.0, .top2_logit = 7.0, .entropy = 0.65 }, 11, " Case", true, 248069);
+    try std.testing.expectEqual(loop_trigger.TriggerKind.ambig_k1, d_k1.kind);
+    try std.testing.expectEqual(@as(u8, 1), d_k1.k_iters);
+
+    const d_k2 = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 8.0, .top2_logit = 7.8, .entropy = 1.40 }, 12, " 1", true, 248069);
+    try std.testing.expectEqual(loop_trigger.TriggerKind.deep_ambig_k2, d_k2.kind);
+    try std.testing.expectEqual(@as(u8, 2), d_k2.k_iters);
+
+    const d_struct = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 10.0, .top2_logit = 7.6, .entropy = 0.42 }, 248069, "</think>", true, 248069);
+    try std.testing.expectEqual(loop_trigger.TriggerKind.struct_missing_path_k1, d_struct.kind);
+    try std.testing.expectEqual(@as(u32, 1), st.struct_triggered_tokens);
+
+    for (0..22) |k| {
+        _ = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 10.0, .top2_logit = 9.0, .entropy = 0.70 }, @intCast(50 + k), " x", true, 248069);
+    }
+    const d_cap = loop_trigger.decideWithPiece(&st, .{ .top1_logit = 10.0, .top2_logit = 9.0, .entropy = 0.70 }, 99, " y", true, 248069);
+    try std.testing.expectEqual(loop_trigger.TriggerKind.skip, d_cap.kind);
+}
+
+test "loop_trigger force_all and Round-2 [20..40) single-stage placement" {
+    var st1 = loop_trigger.init(.{ .enabled = true, .force_all = true, .max_k = 1 });
+    for (0..40) |k| {
+        const dec = loop_trigger.decideWithPiece(&st1, .{ .top1_logit = 30.0, .top2_logit = 0.0, .entropy = 0.0 }, @intCast(k), " ok", false, 248069);
+        try std.testing.expectEqual(@as(u8, 1), dec.k_iters);
+    }
+    try std.testing.expectEqual(@as(u32, 40), st1.triggered_tokens);
+
+    var st2 = loop_trigger.init(.{ .enabled = true, .force_all = true, .max_k = 2 });
+    const dec2 = loop_trigger.decideWithPiece(&st2, .{ .top1_logit = 30.0, .top2_logit = 0.0, .entropy = 0.0 }, 1, " ok", false, 248069);
+    try std.testing.expectEqual(@as(u8, 2), dec2.k_iters);
+    try std.testing.expectEqual(@as(u32, 1), st2.k2_tokens);
+
+    const r_gl = stage_plan.computeStageRangesWithLoop(40, 2, true, true, 20, 40);
+    try std.testing.expectEqual(@as(usize, 0), r_gl[0].start);
+    try std.testing.expectEqual(@as(usize, 20), r_gl[0].end);
+    try std.testing.expectEqual(@as(usize, 20), r_gl[1].start);
+    try std.testing.expectEqual(@as(usize, 40), r_gl[1].end);
+}
+
+test "context_review skips confident easy queries and fires 1-shot missing_path, verify, and stall_pivot" {
+    const prompt_think = [_]i32{ 10, 248068 };
+    var cr = context_review.init(.{ .enabled = true });
+    var ts = think_suppressor.init(.{ .enabled = true }, &prompt_think, 16384);
+    var lt = loop_trigger.init(.{ .enabled = true });
+    ts.think_tokens = 45;
+    lt.total_tokens = 45;
+    lt.entropy_sum = 1.5; // avg_ent = 0.033 (high confidence easy!)
+    try std.testing.expectEqual(context_review.ReviewKind.none, context_review.checkCloseReview(&cr, &ts, &lt, 120, 16000));
+
+    // Complex multi-constraint prompt with short rushed think + ambiguity -> missing_path
+    lt.triggered_tokens = 1;
+    try std.testing.expectEqual(context_review.ReviewKind.missing_path, context_review.checkCloseReview(&cr, &ts, &lt, 420, 16000));
+
+    // Hard uncertain conclusion -> verify_conclusion
+    ts.think_tokens = 1200;
+    lt.total_tokens = 1200;
+    lt.triggered_tokens = 48; // 4.0%
+    try std.testing.expectEqual(context_review.ReviewKind.verify_conclusion, context_review.checkCloseReview(&cr, &ts, &lt, 180, 14000));
+
+    // Mid-trajectory dead-end stall -> stall_pivot, then 1-shot cap prevents second activation!
+    ts.think_tokens = 3600;
+    ts.stall_cues = 18;
+    try std.testing.expectEqual(context_review.ReviewKind.stall_pivot, context_review.checkStallPivot(&cr, &ts, 12000));
+    context_review.markActivated(&cr, &ts, .stall_pivot, false);
+    try std.testing.expectEqual(context_review.ReviewKind.none, context_review.checkStallPivot(&cr, &ts, 12000));
+    try std.testing.expectEqual(@as(usize, 3600 + 640), ts.grace_until_tok);
+}
+
+test "attnTier 3-tier dynamic split selection" {
+    const types = @import("model/types.zig");
+    const dense_cfg = gguf.ModelConfig{};
+    try std.testing.expectEqual(@as(usize, 0), types.attnTier(dense_cfg, 32));
+    try std.testing.expectEqual(@as(usize, 0), types.attnTier(dense_cfg, types.SHORT_ATTN_MAX_POS));
+    try std.testing.expectEqual(@as(usize, 1), types.attnTier(dense_cfg, types.SHORT_ATTN_MAX_POS + 1));
+    try std.testing.expectEqual(@as(usize, 1), types.attnTier(dense_cfg, 4096));
+
+    var qsa_cfg = gguf.ModelConfig{};
+    qsa_cfg.indexer_n_heads = 4;
+    qsa_cfg.indexer_head_dim = 128;
+    qsa_cfg.indexer_compress_ratio = 4;
+    qsa_cfg.indexer_budget = 2048;
+    try std.testing.expectEqual(@as(usize, 0), types.attnTier(qsa_cfg, 128));
+    try std.testing.expectEqual(@as(usize, 1), types.attnTier(qsa_cfg, 512));
+    try std.testing.expectEqual(@as(usize, 1), types.attnTier(qsa_cfg, 2048));
+    try std.testing.expectEqual(@as(usize, 2), types.attnTier(qsa_cfg, 2052));
+}
+
+test "fp8E4M3ToF32 and quantizeFp8B128ToInt4G32 roundtrip" {
+    const safetensors = @import("format/safetensors.zig");
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), safetensors.fp8E4M3ToF32(0x00), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 0.0), safetensors.fp8E4M3ToF32(0x7F), 1e-6);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.0), safetensors.fp8E4M3ToF32(safetensors.f32ToFp8E4M3(1.0)), 1e-4);
+    try std.testing.expectApproxEqAbs(@as(f32, -3.5), safetensors.fp8E4M3ToF32(safetensors.f32ToFp8E4M3(-3.5)), 1e-4);
+
+    const N: usize = 128;
+    const K: usize = 128;
+    var fp8_buf: [N * K]u8 = undefined;
+    var scales = [_]f32{0.05};
+    for (0..N) |r| {
+        for (0..K) |c| {
+            const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((r + c) % 15)) - 7)) * 1.0;
+            fp8_buf[r * K + c] = safetensors.f32ToFp8E4M3(v);
+        }
+    }
+    const q4 = try safetensors.quantizeFp8B128ToInt4G32(std.testing.allocator, &fp8_buf, &scales, N, K);
+    defer std.testing.allocator.free(q4.q4);
+    defer std.testing.allocator.free(q4.scales_f16);
+    try std.testing.expectEqual(N * (K / 2), q4.q4.len);
+    try std.testing.expectEqual(N * (K / 32), q4.scales_f16.len);
+    for (0..32) |c| {
+        const b = q4.q4[c / 2];
+        const nib: i32 = if ((c & 1) == 0) @as(i32, b & 0xF) - 8 else @as(i32, b >> 4) - 8;
+        const sc: f32 = @floatCast(@as(f16, @bitCast(q4.scales_f16[0])));
+        const got = @as(f32, @floatFromInt(nib)) * sc;
+        const exp_v = safetensors.fp8E4M3ToF32(fp8_buf[c]) * scales[0];
+        try std.testing.expectApproxEqAbs(exp_v, got, 0.06);
+    }
+}
+
+test "adaptive_mtp d=1..8 online EMA cost calibration and escalation/contraction" {
+
+    // 1. Bounds & exact geometric expectedTokens(p, d)
+    try std.testing.expectEqual(@as(usize, 8), adaptive_mtp.MAX_DRAFT);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0 + 0.9 + 0.81 + 0.729), adaptive_mtp.expectedTokens(0.9, 3), 1e-6);
+
+    // 2. First observation auto-scales entire prior to true hardware (e.g. fast TP=2 ~11ms)
+    var ctrl = adaptive_mtp.init(true, 8, true);
+    try std.testing.expectEqual(@as(usize, 8), ctrl.max_draft);
+    try std.testing.expectEqual(@as(usize, 2), ctrl.min_draft);
+    try std.testing.expect(!ctrl.calibrated);
+
+    // Simulate fast TP=2 curve (~10 + 0.65*d ms) with high acceptance (p ~ 0.95) -> should escalate to d=7..8
+    for (0..25) |_| {
+        const d = adaptive_mtp.nextDraft(&ctrl, 64);
+        const sim_ms = 9.5 + 0.65 * @as(f64, @floatFromInt(d));
+        adaptive_mtp.observeWithLatency(&ctrl, d, d, sim_ms);
+    }
+    try std.testing.expect(ctrl.calibrated);
+    try std.testing.expect(ctrl.cur_draft >= 7);
+    try std.testing.expect(adaptive_mtp.observedStepCost(&ctrl, ctrl.cur_draft) < 18.0);
+
+    // 3. Outlier spike rejection (e.g. 300ms pause must be clamped and not ruin calibration)
+    const before_spike = adaptive_mtp.observedStepCost(&ctrl, ctrl.cur_draft);
+    adaptive_mtp.updateStepCost(&ctrl, ctrl.cur_draft, 300.0);
+    const after_spike = adaptive_mtp.observedStepCost(&ctrl, ctrl.cur_draft);
+    try std.testing.expect(after_spike < before_spike * 1.30);
+
+    // 4. Low acceptance regime (p ~ 0.35) -> must contract cleanly to d=2..3
+    for (0..20) |_| {
+        const d = adaptive_mtp.nextDraft(&ctrl, 64);
+        const sim_ms = 9.5 + 0.8 * @as(f64, @floatFromInt(d));
+        adaptive_mtp.observeWithLatency(&ctrl, d, if (d >= 2) 1 else 0, sim_ms);
+    }
+    try std.testing.expect(ctrl.cur_draft <= 3);
+}
+
+test "profile_json countMoeHistogram exact unique & bucket distribution" {
+    const pj = @import("model/profile_json.zig");
+    const routing = [_]i32{
+        7,  7,  7,  7,  12, 12, 12, 99, 99, 99,
+        20, 20, 21, 21, 22, 22, 23, 23, 1,  2,
+        3,  4,  5,  6,  8,  9,  10, 11,
+    };
+    const h = pj.countMoeHistogram(&routing);
+    try std.testing.expectEqual(@as(usize, 17), h.n_uniq);
+    try std.testing.expectEqual(@as(usize, 10), h.c1);
+    try std.testing.expectEqual(@as(usize, 4), h.c2);
+    try std.testing.expectEqual(@as(usize, 3), h.c3p);
+    try std.testing.expectEqual(h.n_uniq, h.c1 + h.c2 + h.c3p);
+}
+
+test {
+    _ = @import("tp_tests.zig");
+    _ = @import("tests_global_review.zig");
+    _ = @import("tests_qwen35.zig");
+    _ = @import("tests_dynareason.zig");
+    _ = @import("tests_dynareason_gen.zig");
+    _ = @import("vision/root.zig");
 }

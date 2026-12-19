@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stddef.h>
+#include "orlm_tp_cuda.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -28,7 +29,8 @@ typedef enum {
     ORLM_TYPE_IQ3_S      = 21,
     ORLM_TYPE_IQ4_XS     = 23,
     ORLM_TYPE_BF16       = 30,
-    ORLM_TYPE_FP8_B128   = 100, // Official Qwen3.8-27B-FP8: F8_E4M3 [N, K] + F32 scales [N/128, K/128]
+    ORLM_TYPE_FP8_B128   = 100,
+    ORLM_TYPE_INT4_G32   = 101, // Draft-only INT4 group-32: [N, K/2] u8 + [N, K/32] f16 scales // Official Qwen3.8-27B-FP8: F8_E4M3 [N, K] + F32 scales [N/128, K/128]
 } orlm_qtype_t;
 
 typedef struct orlm_cuda_ctx orlm_cuda_ctx_t;
@@ -226,12 +228,6 @@ int orlm_gemm_f16_tc(
 #define ORLM_KV_LAYER_BYTES_FOR(n_kv) ((size_t)(n_kv) * ORLM_KV_BLOCK_SIZE * (ORLM_KV_HEAD_DIM * 2 + 4))
 #define ORLM_KV_LAYER_BYTES  ORLM_KV_LAYER_BYTES_FOR(ORLM_KV_N_HEADS)
 
-#define ORLM_MAX_BATCH 6
-
-typedef struct {
-    int32_t pos[ORLM_MAX_BATCH];
-    int32_t slot[ORLM_MAX_BATCH];
-} orlm_batch_meta_t;
 
 int orlm_qk_norm_rope_fp8_kv_write_batched(
     orlm_cuda_ctx_t* ctx,
@@ -263,6 +259,15 @@ int orlm_qk_norm_rope_fp8_kv_write(
     const int32_t* page_table_dev,
     int M, int pos_start, const int32_t* pos_dev,
     int n_head, int n_kv_head, int head_dim, int n_rot,
+    float freq_base, float eps);
+
+int orlm_q_norm_rope_only(
+    orlm_cuda_ctx_t* ctx,
+    const float* qg_in,
+    const float* q_norm_w,
+    float* q_out, float* gate_out,
+    int M, int pos_start, const int32_t* pos_dev,
+    int n_head, int head_dim, int n_rot,
     float freq_base, float eps);
 
 int orlm_fp8_paged_attn_decode(
@@ -581,6 +586,15 @@ int orlm_qsa_index_prep_compress(
     float freq_base, float eps, int compress_ratio,
     int update_ring);
 
+int orlm_qsa_prep_q_only(
+    orlm_cuda_ctx_t* ctx,
+    const float* qk_raw,
+    const float* q_norm_w,
+    void* q_idx_f16,
+    int M, int pos_start, const int32_t* pos_dev,
+    int n_idx_heads, int idx_head_dim, int n_rot,
+    float freq_base, float eps);
+
 int orlm_qsa_extract_k_raw(
     orlm_cuda_ctx_t* ctx,
     const float* qk_raw,
@@ -640,6 +654,57 @@ int orlm_argmax_f32(
     const float* logits,
     int32_t* out_ids_dev,
     int M, int vocab_size);
+
+// Single-pass vocab argmax + thinking-end probe:
+// writes out_ids_dev[m] = argmax and out_probe_dev[m*3 + {0:top1, 1:top2, 2:logits[think_end_id]}]
+int orlm_argmax_think_probe_f32(
+    orlm_cuda_ctx_t* ctx,
+    const float* logits,
+    int32_t* out_ids_dev,
+    float* out_probe_dev,
+    int M, int vocab_size, int think_end_id);
+
+// ============================================================================
+// GLM-5.4 Loop Transformer Kernels (Gated Progressive Updates + Pass-1 LoRA)
+// ============================================================================
+int orlm_loop_gated_blend(
+    orlm_cuda_ctx_t* ctx,
+    const float* h_prev, const float* h_cand,
+    const float* gate_logits, const float* gate_bias,
+    float* h_out,
+    int M, int hc_dim);
+
+int orlm_loop_sub_diff(
+    orlm_cuda_ctx_t* ctx,
+    const float* h_cand, const float* h_prev,
+    float* diff_out, size_t n);
+
+int orlm_loop_add_scaled_silu(
+    orlm_cuda_ctx_t* ctx,
+    const float* a, const float* b,
+    float* out_f32, void* out_f16,
+    float scale, size_t n);
+
+int orlm_loop_entry_cond(
+    orlm_cuda_ctx_t* ctx,
+    const float* h_in, const float* delta,
+    const float* stream_scale, float* h_out,
+    int M, int hc_count, int hidden_size);
+
+int orlm_loop_hc_combine_scaled(
+    orlm_cuda_ctx_t* ctx,
+    float* h_inout, const float* block_out,
+    const float* inject_logits, const float* stream_scale,
+    int M, int hc_count, int hidden_size);
+
+int orlm_loop_lora_add(
+    orlm_cuda_ctx_t* ctx,
+    const float* x_f32,
+    const uint16_t* w_a_bf16,
+    const uint16_t* w_b_bf16,
+    float* delta_inout,
+    float* tmp_mid,
+    int M, int D, int rank);
 
 #ifdef __cplusplus
 }

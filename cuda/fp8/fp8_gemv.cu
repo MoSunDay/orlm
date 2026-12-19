@@ -72,10 +72,8 @@ __global__ void k_fp8_b128_gemv_h2(
     const int kb_in_warp = lane >> 3; // 0..3
     const int vec_in_kb  = lane & 7;  // 0..7
 
-    __shared__ alignas(16) uint16_t s_lut[256]; // 512 B (1/128-scaled FP16)
-    __shared__ alignas(16) half2    s_x[M][256]; // 512 halfs/M = 4 KB for M=4
+        __shared__ alignas(16) half2    s_x[M][256]; // 512 halfs/M = 4 KB for M=4
 
-    ((uint32_t*)s_lut)[tid] = ((const uint32_t*)c_fp8_h16_div128)[tid];
 
     float acc[R][M];
 #pragma unroll
@@ -98,7 +96,7 @@ __global__ void k_fp8_b128_gemv_h2(
 
         if (row0 < N) {
             const int kb = (k_base >> 7) + kb_in_warp;
-            const float sc128 = sc_row[kb] * 128.0f;
+            const float sc128 = sc_row[kb] * 256.0f;
             const int vidx = kb * 8 + vec_in_kb;
             const int s_off = (kb_in_warp * 128 + vec_in_kb * 16) >> 1;
 
@@ -120,8 +118,8 @@ __global__ void k_fp8_b128_gemv_h2(
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     const uint32_t u = (c == 0) ? wr[r].x : ((c == 1) ? wr[r].y : ((c == 2) ? wr[r].z : wr[r].w));
-                    const uint32_t p0 = (uint32_t)s_lut[(u >>  0) & 0xFFu] | ((uint32_t)s_lut[(u >>  8) & 0xFFu] << 16);
-                    const uint32_t p1 = (uint32_t)s_lut[(u >> 16) & 0xFFu] | ((uint32_t)s_lut[(u >> 24) & 0xFFu] << 16);
+                    uint32_t p0, p1;
+                    orlm_fp8x4_to_half2x2_div256(u, p0, p1);
                     wh0[r] = *reinterpret_cast<const half2*>(&p0);
                     wh1[r] = *reinterpret_cast<const half2*>(&p1);
                 }
@@ -174,7 +172,7 @@ __global__ void k_fp8_b128_gemv_h2(
 //    streams/warp -> identical register count to R=4 GEMV, 1x X load for BOTH
 //    Gate and Up, fused silu(g) * u in ONE launch!)
 // ============================================================================
-template <int M>
+template <int M, int R = 2>
 __global__ void k_fp8_b128_gate_up_swiglu_h2(
     const uint8_t* __restrict__ Wg, const float* __restrict__ Sg,
     const uint8_t* __restrict__ Wu, const float* __restrict__ Su,
@@ -182,7 +180,6 @@ __global__ void k_fp8_b128_gate_up_swiglu_h2(
     float* __restrict__ out_f32,
     int N, int K)
 {
-    constexpr int R = 2;
     const int warp = threadIdx.y; // 0..3
     const int lane = threadIdx.x; // 0..31
     const int tid  = warp * 32 + lane;
@@ -191,10 +188,8 @@ __global__ void k_fp8_b128_gate_up_swiglu_h2(
     const int kb_in_warp = lane >> 3;
     const int vec_in_kb  = lane & 7;
 
-    __shared__ alignas(16) uint16_t s_lut[256];
-    __shared__ alignas(16) half2    s_x[M][256];
+        __shared__ alignas(16) half2    s_x[M][256];
 
-    ((uint32_t*)s_lut)[tid] = ((const uint32_t*)c_fp8_h16_div128)[tid];
 
     float acc_g[R][M], acc_u[R][M];
 #pragma unroll
@@ -216,8 +211,8 @@ __global__ void k_fp8_b128_gate_up_swiglu_h2(
 
         if (row0 < N) {
             const int kb = (k_base >> 7) + kb_in_warp;
-            const float scg128 = scg_row[kb] * 128.0f;
-            const float scu128 = scu_row[kb] * 128.0f;
+            const float scg128 = scg_row[kb] * 256.0f;
+            const float scu128 = scu_row[kb] * 256.0f;
             const int vidx = kb * 8 + vec_in_kb;
             const int s_off = (kb_in_warp * 128 + vec_in_kb * 16) >> 1;
 
@@ -244,10 +239,10 @@ __global__ void k_fp8_b128_gate_up_swiglu_h2(
                 for (int r = 0; r < R; ++r) {
                     const uint32_t ug = (c == 0) ? rg[r].x : ((c == 1) ? rg[r].y : ((c == 2) ? rg[r].z : rg[r].w));
                     const uint32_t uu = (c == 0) ? ru[r].x : ((c == 1) ? ru[r].y : ((c == 2) ? ru[r].z : ru[r].w));
-                    const uint32_t pg0 = (uint32_t)s_lut[(ug >>  0) & 0xFFu] | ((uint32_t)s_lut[(ug >>  8) & 0xFFu] << 16);
-                    const uint32_t pg1 = (uint32_t)s_lut[(ug >> 16) & 0xFFu] | ((uint32_t)s_lut[(ug >> 24) & 0xFFu] << 16);
-                    const uint32_t pu0 = (uint32_t)s_lut[(uu >>  0) & 0xFFu] | ((uint32_t)s_lut[(uu >>  8) & 0xFFu] << 16);
-                    const uint32_t pu1 = (uint32_t)s_lut[(uu >> 16) & 0xFFu] | ((uint32_t)s_lut[(uu >> 24) & 0xFFu] << 16);
+                    uint32_t pg0, pg1;
+                    orlm_fp8x4_to_half2x2_div256(ug, pg0, pg1);
+                    uint32_t pu0, pu1;
+                    orlm_fp8x4_to_half2x2_div256(uu, pu0, pu1);
                     gh0[r] = *reinterpret_cast<const half2*>(&pg0);
                     gh1[r] = *reinterpret_cast<const half2*>(&pg1);
                     uh0[r] = *reinterpret_cast<const half2*>(&pu0);
@@ -327,9 +322,7 @@ __global__ void k_fp8_b128_gemv_h2_multi3(
     const int kb_in_warp = lane >> 3;
     const int vec_in_kb  = lane & 7;
 
-    __shared__ alignas(16) uint16_t s_lut[256];
-    __shared__ alignas(16) half2    s_x[M][256];
-    ((uint32_t*)s_lut)[tid] = ((const uint32_t*)c_fp8_h16_div128)[tid];
+        __shared__ alignas(16) half2    s_x[M][256];
 
     float acc[R][M];
 #pragma unroll
@@ -354,7 +347,7 @@ __global__ void k_fp8_b128_gemv_h2_multi3(
 
         if (row0 < N) {
             const int kb = (k_base >> 7) + kb_in_warp;
-            const float sc128 = sc_row[kb] * 128.0f;
+            const float sc128 = sc_row[kb] * 256.0f;
             const int vidx = kb * 8 + vec_in_kb;
             const int s_off = (kb_in_warp * 128 + vec_in_kb * 16) >> 1;
 
@@ -377,8 +370,8 @@ __global__ void k_fp8_b128_gemv_h2_multi3(
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     const uint32_t u = (c == 0) ? wr[r].x : ((c == 1) ? wr[r].y : ((c == 2) ? wr[r].z : wr[r].w));
-                    const uint32_t p0 = (uint32_t)s_lut[(u >>  0) & 0xFFu] | ((uint32_t)s_lut[(u >>  8) & 0xFFu] << 16);
-                    const uint32_t p1 = (uint32_t)s_lut[(u >> 16) & 0xFFu] | ((uint32_t)s_lut[(u >> 24) & 0xFFu] << 16);
+                    uint32_t p0, p1;
+                    orlm_fp8x4_to_half2x2_div256(u, p0, p1);
                     wh0[r] = *reinterpret_cast<const half2*>(&p0);
                     wh1[r] = *reinterpret_cast<const half2*>(&p1);
                 }
@@ -444,23 +437,25 @@ int orlm_fp8_b128_gemv(
     int M, int N, int K,
     int add_to_y)
 {
+    if ((K & 127) == 0 && N >= 256 && ((M >= 7 && M <= 8) || (K <= 4096 && (M >= 6 || (M >= 4 && N <= 8192))))) {
+        return orlm_fp8_b128_wmma_gemv(ctx, W_fp8, scales_f32, x_f32, y_f32, M, N, K, add_to_y);
+    }
     cudaStream_t s = ctx->compute_stream;
     dim3 block(32, 4);
-    const bool small_n = (N <= 2048);
-    const bool use_r3 = (!small_n && M == 6);
-    dim3 grid(small_n ? ((N + 7) / 8) : (use_r3 ? ((N + 11) / 12) : ((N + 15) / 16)));
-
-    if (M > 6) {
-        for (int off = 0; off < M; off += 6) {
-            int c = (M - off < 6) ? (M - off) : 6;
+    if (M > 9) {
+        for (int off = 0; off < M; off += 9) {
+            int c = (M - off < 9) ? (M - off) : 9;
             int rc = orlm_fp8_b128_gemv(ctx, W_fp8, scales_f32, x_f32 + (size_t)off * K, y_f32 + (size_t)off * N, c, N, K, add_to_y);
             if (rc != 0) return rc;
         }
         return 0;
     }
 
+    const bool use_r2 = (N <= 2048 || M >= 7); // R=2 keeps low regs & single-pass HBM2 for M=7..9!
+    dim3 grid(use_r2 ? ((N + 7) / 8) : ((N + 15) / 16));
+
     if (!add_to_y) {
-        if (small_n) {
+        if (use_r2) {
             switch (M) {
                 case 1: k_fp8_b128_gemv_h2<1, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 2: k_fp8_b128_gemv_h2<2, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
@@ -468,9 +463,10 @@ int orlm_fp8_b128_gemv(
                 case 4: k_fp8_b128_gemv_h2<4, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 5: k_fp8_b128_gemv_h2<5, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 6: k_fp8_b128_gemv_h2<6, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 7: k_fp8_b128_gemv_h2<7, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 8: k_fp8_b128_gemv_h2<8, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 9: k_fp8_b128_gemv_h2<9, 2, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
             }
-        } else if (use_r3) {
-            k_fp8_b128_gemv_h2<6, 3, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K);
         } else {
             switch (M) {
                 case 1: k_fp8_b128_gemv_h2<1, 4, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
@@ -478,10 +474,11 @@ int orlm_fp8_b128_gemv(
                 case 3: k_fp8_b128_gemv_h2<3, 4, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 4: k_fp8_b128_gemv_h2<4, 4, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 5: k_fp8_b128_gemv_h2<5, 4, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 6: k_fp8_b128_gemv_h2<6, 4, false><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
             }
         }
     } else {
-        if (small_n) {
+        if (use_r2) {
             switch (M) {
                 case 1: k_fp8_b128_gemv_h2<1, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 2: k_fp8_b128_gemv_h2<2, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
@@ -489,9 +486,10 @@ int orlm_fp8_b128_gemv(
                 case 4: k_fp8_b128_gemv_h2<4, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 5: k_fp8_b128_gemv_h2<5, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 6: k_fp8_b128_gemv_h2<6, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 7: k_fp8_b128_gemv_h2<7, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 8: k_fp8_b128_gemv_h2<8, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 9: k_fp8_b128_gemv_h2<9, 2, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
             }
-        } else if (use_r3) {
-            k_fp8_b128_gemv_h2<6, 3, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K);
         } else {
             switch (M) {
                 case 1: k_fp8_b128_gemv_h2<1, 4, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
@@ -499,6 +497,7 @@ int orlm_fp8_b128_gemv(
                 case 3: k_fp8_b128_gemv_h2<3, 4, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 4: k_fp8_b128_gemv_h2<4, 4, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
                 case 5: k_fp8_b128_gemv_h2<5, 4, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
+                case 6: k_fp8_b128_gemv_h2<6, 4, true><<<grid, block, 0, s>>>(W_fp8, scales_f32, x_f32, y_f32, N, K); break;
             }
         }
     }
@@ -513,16 +512,28 @@ int orlm_fp8_b128_gate_up_swiglu(
     float* out_f32,
     int M, int N, int K)
 {
+    if (M > 9) {
+        for (int off = 0; off < M; off += 9) {
+            int c = (M - off < 9) ? (M - off) : 9;
+            int rc = orlm_fp8_b128_gate_up_swiglu(ctx, W_gate, S_gate, W_up, S_up, x_f32 + (size_t)off * K, out_f32 + (size_t)off * N, c, N, K);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
     cudaStream_t s = ctx->compute_stream;
     dim3 block(32, 4);
-    dim3 grid((N + 7) / 8); // 4 warps * 2 rows/warp = 8 rows/CTA!
+    dim3 grid_r2((N + 7) / 8); // 4 warps * 2 rows/warp = 8 rows/CTA (M=1..6)
+    dim3 grid_r1((N + 3) / 4); // 4 warps * 1 row/warp  = 4 rows/CTA (M=7..9, single-pass HBM2!)
     switch (M) {
-        case 1: k_fp8_b128_gate_up_swiglu_h2<1><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
-        case 2: k_fp8_b128_gate_up_swiglu_h2<2><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
-        case 3: k_fp8_b128_gate_up_swiglu_h2<3><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
-        case 4: k_fp8_b128_gate_up_swiglu_h2<4><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
-        case 5: k_fp8_b128_gate_up_swiglu_h2<5><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
-        case 6: k_fp8_b128_gate_up_swiglu_h2<6><<<grid, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 1: k_fp8_b128_gate_up_swiglu_h2<1, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 2: k_fp8_b128_gate_up_swiglu_h2<2, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 3: k_fp8_b128_gate_up_swiglu_h2<3, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 4: k_fp8_b128_gate_up_swiglu_h2<4, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 5: k_fp8_b128_gate_up_swiglu_h2<5, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 6: k_fp8_b128_gate_up_swiglu_h2<6, 2><<<grid_r2, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 7: k_fp8_b128_gate_up_swiglu_h2<7, 1><<<grid_r1, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 8: k_fp8_b128_gate_up_swiglu_h2<8, 1><<<grid_r1, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
+        case 9: k_fp8_b128_gate_up_swiglu_h2<9, 1><<<grid_r1, block, 0, s>>>(W_gate, S_gate, W_up, S_up, x_f32, out_f32, N, K); break;
         default: return -1;
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
@@ -536,9 +547,15 @@ int orlm_fp8_b128_gemv_multi3(
     const uint8_t* W2, const float* S2, float* Y2, int N2,
     int M, int K)
 {
-    if (M > 6) {
-        for (int off = 0; off < M; off += 6) {
-            int c = (M - off < 6) ? (M - off) : 6;
+    if ((K & 127) == 0 && ((M >= 7 && M <= 8) || (K <= 4096 && M >= 4))) {
+        return orlm_fp8_bf16_wmma_multi4(
+            ctx, x_f32,
+            W0, S0, Y0, N0, W1, S1, Y1, N1, W2, S2, Y2, N2,
+            nullptr, nullptr, nullptr, 0, M, K);
+    }
+    if (M > 9) {
+        for (int off = 0; off < M; off += 9) {
+            int c = (M - off < 9) ? (M - off) : 9;
             int rc = orlm_fp8_b128_gemv_multi3(
                 ctx, x_f32 + (size_t)off * K,
                 W0, S0, Y0 ? (Y0 + (size_t)off * N0) : nullptr, N0,
@@ -550,7 +567,7 @@ int orlm_fp8_b128_gemv_multi3(
         return 0;
     }
     cudaStream_t s = ctx->compute_stream;
-    constexpr int B = 8; // 4 warps * R=2 -> 64 regs at M=5, 8 CTAs/SM!
+    constexpr int B = 8; // 4 warps * R=2 -> single-pass HBM2 for M=1..9!
     const int b0 = (N0 > 0) ? ((N0 + B - 1) / B) : 0;
     const int b1 = (N1 > 0) ? ((N1 + B - 1) / B) : 0;
     const int b2 = (N2 > 0) ? ((N2 + B - 1) / B) : 0;
@@ -565,6 +582,9 @@ int orlm_fp8_b128_gemv_multi3(
         case 4: k_fp8_b128_gemv_h2_multi3<4, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
         case 5: k_fp8_b128_gemv_h2_multi3<5, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
         case 6: k_fp8_b128_gemv_h2_multi3<6, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
+        case 7: k_fp8_b128_gemv_h2_multi3<7, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
+        case 8: k_fp8_b128_gemv_h2_multi3<8, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
+        case 9: k_fp8_b128_gemv_h2_multi3<9, 2><<<grid, block, 0, s>>>(x_f32, W0, S0, Y0, N0, b0, W1, S1, Y1, N1, b1, W2, S2, Y2, N2, K); break;
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }

@@ -1,13 +1,24 @@
 const std = @import("std");
 const tokenizer = @import("../text/tokenizer.zig");
 const chat_template = @import("../text/chat_template.zig");
+const think_suppressor = @import("../sampling/think_suppressor.zig");
 const salt_cache = @import("../cache/salt/root.zig");
 const model = @import("../model/root.zig");
+const vision_mod = @import("../vision/root.zig");
 const metrics = @import("metrics.zig");
 const http = @import("http.zig");
 const model_pool = @import("model_pool.zig");
 const scheduler = @import("scheduler.zig");
 const admin_handlers = @import("admin_handlers.zig");
+const dynareason_handlers = @import("dynareason_handlers.zig");
+const global_review_pass = @import("global_review_pass.zig");
+
+fn parseKbPolicy(s_opt: ?[]const u8) ?model.dynareason_gen.SessionKbPolicy {
+    const s = s_opt orelse return null;
+    if (std.mem.eql(u8, s, "sticky")) return .sticky;
+    if (std.mem.eql(u8, s, "latest")) return .latest;
+    return null;
+}
 
 pub fn handleConnThread(srv: *scheduler.Server, conn: std.net.Server.Connection) void {
     defer conn.stream.close();
@@ -88,6 +99,22 @@ pub fn handleConnection(srv: *scheduler.Server, stream: std.net.Stream) !void {
     }
     if (std.mem.eql(u8, req.path, "/metrics")) {
         try admin_handlers.handleMetrics(srv, aa, stream);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/v1/dynareason/validate")) {
+        try dynareason_handlers.handleValidate(srv, aa, stream, req.body);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/v1/dynareason/reload")) {
+        try dynareason_handlers.handleReload(srv, aa, stream, req.body);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/v1/dynareason/rollback")) {
+        try dynareason_handlers.handleRollback(srv, aa, stream, req.body);
+        return;
+    }
+    if (std.mem.eql(u8, req.path, "/v1/dynareason/status")) {
+        try dynareason_handlers.handleStatus(srv, aa, stream);
         return;
     }
     if (std.mem.eql(u8, req.path, "/tokenize")) {
@@ -186,6 +213,7 @@ fn handleCompletion(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.n
         .stops = &stops,
         .endpoint = .completion,
         .out_tokens = &gen_ids,
+        .kb_policy_override = parseKbPolicy(http.extractDynareasonPolicy(obj)),
     };
     const st = scheduler.runRequestBlocking(srv, &breq) catch |err| {
         const status = if (err == error.ContextLengthExceeded) "400 Bad Request" else "500 Internal Server Error";
@@ -228,24 +256,6 @@ fn handleCompletion(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.n
     try http.sendJson(stream, "200 OK", out.items);
 }
 
-fn parseMessageContent(aa: std.mem.Allocator, cv: std.json.Value) ![]const u8 {
-    return switch (cv) {
-        .string => |s| s,
-        .array => |parts| blk: {
-            var cbuf = std.ArrayList(u8).init(aa);
-            for (parts.items) |p| {
-                if (p == .object) {
-                    if (p.object.get("text")) |tv| {
-                        if (tv == .string) try cbuf.appendSlice(tv.string);
-                    }
-                }
-            }
-            break :blk cbuf.items;
-        },
-        else => "",
-    };
-}
-
 fn splitThinking(full_text: []const u8, thinking_active: bool) struct { reasoning: []const u8, content: []const u8 } {
     if (thinking_active) {
         if (std.mem.indexOf(u8, full_text, "</think>")) |idx| {
@@ -281,13 +291,14 @@ fn handleChatCompletions(srv: *scheduler.Server, aa: std.mem.Allocator, stream: 
     const thinking_active = enable_thinking and !std.mem.eql(u8, reasoning_effort, "off");
 
     var incoming_msgs = std.ArrayList(chat_template.ChatMessage).init(aa);
+    var images_list = std.ArrayList(vision_mod.ImageInput).init(aa);
     if (obj.get("messages")) |mv| {
         if (mv == .array) {
             for (mv.array.items) |item| {
                 if (item != .object) continue;
                 const mo = item.object;
                 const role = if (mo.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                const content = if (mo.get("content")) |cv| try parseMessageContent(aa, cv) else "";
+                const content = if (mo.get("content")) |cv| try vision_mod.openai_mm.parseMessageContent(aa, cv, &images_list) else "";
                 const rc: ?[]const u8 = if (mo.get("reasoning_content")) |rv| (if (rv == .string) rv.string else null) else null;
                 try incoming_msgs.append(.{ .role = role, .content = content, .reasoning_content = rc });
             }
@@ -322,8 +333,9 @@ fn handleChatCompletions(srv: *scheduler.Server, aa: std.mem.Allocator, stream: 
     var gen_ids = std.ArrayList(i32).init(srv.allocator);
     defer gen_ids.deinit();
 
+    const kb_pol = parseKbPolicy(http.extractDynareasonPolicy(obj));
     if (do_stream) {
-        try streamChatSse(srv, model_idx, entry, aa, stream, prompt_ids, salt, sp, &stops, &gen_ids, thinking_active, incoming_msgs.items, continue_session);
+        try streamChatSse(srv, model_idx, entry, aa, stream, prompt_ids, images_list.items, salt, sp, &stops, &gen_ids, thinking_active, incoming_msgs.items, continue_session, kb_pol);
         return;
     }
 
@@ -333,13 +345,15 @@ fn handleChatCompletions(srv: *scheduler.Server, aa: std.mem.Allocator, stream: 
     var breq = scheduler.BatchRequest{
         .model_idx = model_idx,
         .prompt_ids = prompt_ids,
+        .images = images_list.items,
         .salt = salt,
         .sp = sp,
         .stops = &stops,
         .endpoint = .chat,
         .out_tokens = &gen_ids,
+        .kb_policy_override = kb_pol,
     };
-    const st = scheduler.runRequestBlocking(srv, &breq) catch |err| {
+    var st = scheduler.runRequestBlocking(srv, &breq) catch |err| {
         const status = if (err == error.ContextLengthExceeded) "400 Bad Request" else "500 Internal Server Error";
         const em = try std.fmt.allocPrint(aa, "{{\"error\":\"generation failed: {}\",\"max_context_tokens\":{d}}}", .{ err, entry.max_context_tokens });
         try http.sendJson(stream, status, em);
@@ -350,8 +364,30 @@ fn handleChatCompletions(srv: *scheduler.Server, aa: std.mem.Allocator, stream: 
     if (emit_len > 0 and (gen_ids.items[emit_len - 1] == entry.tok.eos_id or gen_ids.items[emit_len - 1] == entry.tok.im_end_id)) {
         emit_len -= 1;
     }
-    const full_text = try tokenizer.decode(entry.tok, aa, gen_ids.items[0..emit_len]);
-    const parts = splitThinking(full_text, thinking_active);
+    const full_text_raw = try tokenizer.decode(entry.tok, aa, gen_ids.items[0..emit_len]);
+    const full_text = try global_review_pass.sanitizeUtf8(aa, full_text_raw);
+    var parts = splitThinking(full_text, thinking_active);
+
+    const audit = global_review_pass.maybeRunCleanKvAudit(
+        srv,
+        model_idx,
+        entry,
+        aa,
+        effective_msgs,
+        tools_raw.items,
+        prompt_ids,
+        enable_thinking,
+        reasoning_effort,
+        sp,
+        &stops,
+        full_text,
+        parts.content,
+        st,
+    ) catch global_review_pass.AuditResult{};
+    if (audit.ran) {
+        parts = splitThinking(audit.full_text, thinking_active);
+        st = audit.stats;
+    }
 
     salt_cache.recordSessionTurn(
         srv.pool.salt_store,
@@ -377,13 +413,23 @@ fn handleChatCompletions(srv: *scheduler.Server, aa: std.mem.Allocator, stream: 
         try std.json.stringify(parts.reasoning, .{}, w);
     }
     try w.print(
-        "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"cache_n\":{d},\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},\"evict_restore_ms\":{d:.2},\"model_switch_ms\":{d:.2},\"salt_evicted_other\":{},\"salt_restored_from_host\":{},\"salt_restored_from_disk\":{},\"draft_n\":{d},\"draft_n_accepted\":{d},\"avg_draft_len\":{d:.2}}}}}",
+        "}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"vision_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d},\"vision_tokens\":{d}}}}},\"timings\":{{\"prompt_n\":{d},\"cache_n\":{d},\"vision_n\":{d},\"vision_encode_ms\":{d:.2},\"vision_cache_hits\":{d},\"vision_cache_misses\":{d},\"prompt_ms\":{d:.2},\"prompt_per_second\":{d:.2},\"predicted_n\":{d},\"predicted_ms\":{d:.2},\"predicted_per_second\":{d:.2},",
         .{
-            st.prompt_tokens,     st.generated_tokens,   st.prompt_tokens + st.generated_tokens, st.cached_tokens,
-            st.prefill_tokens,    st.cached_tokens,      st.prefill_ms,                          pre_tps,
-            st.generated_tokens,  st.decode_ms,          dec_tps,                                st.evict_restore_ms,
-            breq.model_switch_ms, st.salt_evicted_other, st.salt_restored_from_host,             st.salt_restored_from_disk,
-            st.draft_total,       st.draft_accepted,     st.avg_mtp_draft,
+            st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.vision_tokens,
+            st.cached_tokens, st.vision_tokens,    st.prefill_tokens,                      st.cached_tokens,
+            st.vision_tokens, st.vision_encode_ms, st.vision_cache_hits,                   st.vision_cache_misses,
+            st.prefill_ms,    pre_tps,             st.generated_tokens,                    st.decode_ms,
+            dec_tps,
+        },
+    );
+    try w.print(
+        "\"evict_restore_ms\":{d:.2},\"model_switch_ms\":{d:.2},\"salt_evicted_other\":{},\"salt_restored_from_host\":{},\"salt_restored_from_disk\":{},\"draft_n\":{d},\"draft_n_accepted\":{d},\"avg_draft_len\":{d:.2},\"think_tokens\":{d},\"think_suppressed\":{},\"think_suppress_reason\":\"{s}\",\"loop_triggered_tokens\":{d},\"loop_total_tokens\":{d},\"loop_k2_tokens\":{d},\"loop_struct_tokens\":{d},\"avg_token_margin\":{d:.3},\"avg_token_entropy\":{d:.4},\"dynareason_gen_id\":{d},\"dynareason_kb_sha256\":\"{s}\"}}}}",
+        .{
+            st.evict_restore_ms,        breq.model_switch_ms, st.salt_evicted_other,                                 st.salt_restored_from_host,
+            st.salt_restored_from_disk, st.draft_total,       st.draft_accepted,                                     st.avg_mtp_draft,
+            st.think_tokens,            st.think_suppressed,  think_suppressor.reasonName(st.think_suppress_reason), st.loop_triggered_tokens,
+            st.loop_total_tokens,       st.loop_k2_tokens,    st.loop_struct_tokens,                                 st.avg_token_margin,
+            st.avg_token_entropy,       breq.served_gen_id,   breq.served_kb_sha256[0..],
         },
     );
     try http.sendJson(stream, "200 OK", out.items);
@@ -396,6 +442,7 @@ fn streamChatSse(
     aa: std.mem.Allocator,
     stream: std.net.Stream,
     prompt_ids: []const i32,
+    images: []const vision_mod.ImageInput,
     salt: ?[]const u8,
     sp: @import("../sampling/sampler.zig").SamplingParams,
     stops: []const i32,
@@ -403,6 +450,7 @@ fn streamChatSse(
     thinking_active: bool,
     incoming_msgs: []const chat_template.ChatMessage,
     continue_session: bool,
+    kb_policy_override: ?model.dynareason_gen.SessionKbPolicy,
 ) !void {
     try stream.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n");
 
@@ -418,12 +466,14 @@ fn streamChatSse(
     var breq = scheduler.BatchRequest{
         .model_idx = model_idx,
         .prompt_ids = prompt_ids,
+        .images = images,
         .salt = salt,
         .sp = sp,
         .stops = stops,
         .endpoint = .chat,
         .out_tokens = gen_ids,
         .stream_q = &stream_q,
+        .kb_policy_override = kb_policy_override,
     };
     try scheduler.submitRequest(srv, &breq);
 
@@ -524,8 +574,8 @@ fn streamChatSse(
         try fw.writeAll("data: {\"id\":\"chatcmpl-orlm\",\"object\":\"chat.completion.chunk\",\"model\":");
         try std.json.stringify(entry.id, .{}, fw);
         try fw.print(
-            ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n",
-            .{ st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.cached_tokens },
+            ",\"choices\":[{{\"index\":0,\"delta\":{{}},\"finish_reason\":\"stop\"}}],\"usage\":{{\"prompt_tokens\":{d},\"completion_tokens\":{d},\"total_tokens\":{d},\"vision_tokens\":{d},\"prompt_tokens_details\":{{\"cached_tokens\":{d},\"vision_tokens\":{d}}}}}}}\n\ndata: [DONE]\n\n",
+            .{ st.prompt_tokens, st.generated_tokens, st.prompt_tokens + st.generated_tokens, st.vision_tokens, st.cached_tokens, st.vision_tokens },
         );
         try stream.writeAll(fbuf.items);
     }
@@ -549,6 +599,7 @@ fn handleResponses(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.ne
     const entry = &srv.pool.models[model_idx];
 
     var incoming_msgs = std.ArrayList(chat_template.ChatMessage).init(aa);
+    var images_list = std.ArrayList(vision_mod.ImageInput).init(aa);
     if (obj.get("input")) |iv| {
         switch (iv) {
             .string => |s| try incoming_msgs.append(.{ .role = "user", .content = s }),
@@ -557,7 +608,7 @@ fn handleResponses(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.ne
                     if (it != .object) continue;
                     const ro = it.object;
                     const role = if (ro.get("role")) |rv| (if (rv == .string) rv.string else "user") else "user";
-                    const text = if (ro.get("content")) |cv| try parseMessageContent(aa, cv) else "";
+                    const text = if (ro.get("content")) |cv| try vision_mod.openai_mm.parseMessageContent(aa, cv, &images_list) else "";
                     try incoming_msgs.append(.{ .role = role, .content = text });
                 }
             },
@@ -583,6 +634,7 @@ fn handleResponses(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.ne
     var breq = scheduler.BatchRequest{
         .model_idx = model_idx,
         .prompt_ids = prompt_ids,
+        .images = images_list.items,
         .salt = salt,
         .sp = sp,
         .stops = &stops,
@@ -609,8 +661,8 @@ fn handleResponses(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.ne
     try std.json.stringify(entry.id, .{}, w);
     try w.writeAll(",\"output\":[{\"type\":\"message\",\"role\":\"assistant\",\"content\":[{\"type\":\"output_text\",\"text\":");
     try std.json.stringify(text, .{}, w);
-    try w.print("}}]}}],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d}}}}},\"timings\":{{\"model_switch_ms\":{d:.2},\"evict_restore_ms\":{d:.2}}}}}", .{
-        st.prompt_tokens, st.generated_tokens, st.cached_tokens, breq.model_switch_ms, st.evict_restore_ms,
+    try w.print("}}]}}],\"usage\":{{\"input_tokens\":{d},\"output_tokens\":{d},\"vision_tokens\":{d},\"input_tokens_details\":{{\"cached_tokens\":{d},\"vision_tokens\":{d}}}}},\"timings\":{{\"vision_encode_ms\":{d:.2},\"model_switch_ms\":{d:.2},\"evict_restore_ms\":{d:.2}}}}}", .{
+        st.prompt_tokens, st.generated_tokens, st.vision_tokens, st.cached_tokens, st.vision_tokens, st.vision_encode_ms, breq.model_switch_ms, st.evict_restore_ms,
     });
     try http.sendJson(stream, "200 OK", out.items);
 }

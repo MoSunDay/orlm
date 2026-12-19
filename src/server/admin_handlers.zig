@@ -4,6 +4,7 @@ const metrics = @import("metrics.zig");
 const http = @import("http.zig");
 const model_pool = @import("model_pool.zig");
 const scheduler = @import("scheduler.zig");
+const dynareason_handlers = @import("dynareason_handlers.zig");
 
 fn locToStr(loc: salt_cache.ContextLocation) []const u8 {
     return switch (loc) {
@@ -328,7 +329,11 @@ pub fn handleSessionDetail(
 
 pub fn handleMetrics(srv: *scheduler.Server, aa: std.mem.Allocator, stream: std.net.Stream) !void {
     metrics.updateSnapshot(&srv.reg, model_pool.capturePoolSnapshot(srv.pool));
-    const body = try metrics.formatPrometheus(&srv.reg, aa);
+    const base_body = try metrics.formatPrometheus(&srv.reg, aa);
+    var full = std.ArrayList(u8).init(aa);
+    try full.appendSlice(base_body);
+    try dynareason_handlers.appendPrometheusMetrics(srv, full.writer());
+    const body = full.items;
     var hdr_buf: [256]u8 = undefined;
     const hdr = try std.fmt.bufPrint(&hdr_buf, "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4; charset=utf-8\r\nContent-Length: {d}\r\nConnection: close\r\n\r\n", .{body.len});
     try stream.writeAll(hdr);

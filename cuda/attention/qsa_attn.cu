@@ -1,4 +1,6 @@
 #include "attention/kv_common.cuh"
+#include "fp8/fp8_common.cuh"
+#include "orlm_tp_cuda.h"
 #include <stdio.h>
 
 // ============================================================================
@@ -36,17 +38,19 @@ __global__ void k_fp8_paged_decode_sparse_stage1(
     const int tail_count = (q_pos + 1) - tail_start;
     const int active_blocks = min(n_blocks, block_topk);
 
-    const int blocks_per_split = (active_blocks + n_splits - 1) / n_splits;
-    const int b_beg = split * blocks_per_split;
-    const int b_end = min(b_beg + blocks_per_split, active_blocks);
-
-    __shared__ uint16_t s_lut[256];
-    __shared__ half2    s_k[4][128];
-    __shared__ half2    s_v[4][128];
-
-    for (int i = tid; i < 256; i += n_threads) {
-        s_lut[i] = qsa_fp8_to_h16_bits(i);
+    const int b_beg = (active_blocks <= n_splits) ? split : ((split * active_blocks) / n_splits);
+    const int b_end = (active_blocks <= n_splits) ? min(split + 1, active_blocks) : (((split + 1) * active_blocks) / n_splits);
+    if (b_beg >= b_end && !(split == 0 && tail_count > 0)) {
+        if (lane == 0) {
+            const size_t idx_base = (((size_t)m * n_head + h) * n_splits + split);
+            partial_ml[idx_base * 2 + 0] = -FLT_MAX;
+            partial_ml[idx_base * 2 + 1] = 0.0f;
+        }
+        return;
     }
+
+    __shared__ half2 s_k[4][128];
+    __shared__ half2 s_v[4][128];
 
     const float2* qp2 = (const float2*)(q_in + ((size_t)m * n_head + h) * 256);
     const float2 q0 = qp2[lane +  0];
@@ -85,8 +89,8 @@ __global__ void k_fp8_paged_decode_sparse_stage1(
         for (int idx = tid; idx < total_vecs; idx += n_threads) {
             const int s = idx >> 4;
             const int vec = idx & 15;
-            const half2 ks2 = __half2half2(ks_ptr[s]);
-            const half2 vs2 = __half2half2(vs_ptr[s]);
+            const half2 ks2 = __float2half2_rn(__half2float(ks_ptr[s]) * 256.0f);
+            const half2 vs2 = __float2half2_rn(__half2float(vs_ptr[s]) * 256.0f);
             const uint4 kp = __ldg(k_src4 + idx);
             const uint4 vp = __ldg(v_src4 + idx);
             const uint32_t kw[4] = { kp.x, kp.y, kp.z, kp.w };
@@ -94,15 +98,12 @@ __global__ void k_fp8_paged_decode_sparse_stage1(
             const int c0 = vec * 8;
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const uint32_t uk = kw[i];
-                const uint32_t pk0 = (uint32_t)s_lut[(uk >>  0) & 0xFFu] | ((uint32_t)s_lut[(uk >>  8) & 0xFFu] << 16);
-                const uint32_t pk1 = (uint32_t)s_lut[(uk >> 16) & 0xFFu] | ((uint32_t)s_lut[(uk >> 24) & 0xFFu] << 16);
+                uint32_t pk0, pk1, pv0, pv1;
+                orlm_fp8x4_to_half2x2_div256(kw[i], pk0, pk1);
                 s_k[s][c0 + 2 * i + 0] = __hmul2(*reinterpret_cast<const half2*>(&pk0), ks2);
                 s_k[s][c0 + 2 * i + 1] = __hmul2(*reinterpret_cast<const half2*>(&pk1), ks2);
 
-                const uint32_t uv = vw[i];
-                const uint32_t pv0 = (uint32_t)s_lut[(uv >>  0) & 0xFFu] | ((uint32_t)s_lut[(uv >>  8) & 0xFFu] << 16);
-                const uint32_t pv1 = (uint32_t)s_lut[(uv >> 16) & 0xFFu] | ((uint32_t)s_lut[(uv >> 24) & 0xFFu] << 16);
+                orlm_fp8x4_to_half2x2_div256(vw[i], pv0, pv1);
                 s_v[s][c0 + 2 * i + 0] = __hmul2(*reinterpret_cast<const half2*>(&pv0), vs2);
                 s_v[s][c0 + 2 * i + 1] = __hmul2(*reinterpret_cast<const half2*>(&pv1), vs2);
             }
@@ -349,7 +350,7 @@ __global__ void k_fp8_paged_prefill_sparse(
 
 extern "C" {
 
-int orlm_fp8_paged_attn_decode_sparse(
+int orlm_fp8_paged_attn_decode_sparse_tier(
     orlm_cuda_ctx_t* ctx,
     const float* q_in, const float* gate_in,
     const uint8_t* kv_pool, int layer_idx, int n_layers,
@@ -359,17 +360,19 @@ int orlm_fp8_paged_attn_decode_sparse(
     float* scratch,
     int M, int kv_len_start, const int32_t* kv_len_dev,
     int n_head, int n_kv_head, int head_dim, float scale,
-    int block_topk, int compress_ratio, int force_sparse)
+    int block_topk, int compress_ratio, int attn_tier)
 {
     (void)head_dim;
-    const bool use_dense = (kv_len_dev != nullptr)
-        ? (force_sparse == 0)
-        : (((kv_len_start + M) / compress_ratio) <= block_topk);
-    if (use_dense) {
-        return orlm_fp8_paged_attn_decode(
+    int eff_tier = attn_tier;
+    if (kv_len_dev == nullptr) {
+        if (((kv_len_start + M) / compress_ratio) > block_topk) eff_tier = 2;
+        else eff_tier = ((kv_len_start + M) <= 160) ? 0 : 1;
+    }
+    if (eff_tier < 2) {
+        return orlm_fp8_paged_attn_decode_tier(
             ctx, q_in, gate_in, kv_pool, layer_idx, n_layers, page_table_dev,
             out_f32, nullptr, scratch, M, kv_len_start, kv_len_dev,
-            n_head, n_kv_head, head_dim, scale);
+            n_head, n_kv_head, head_dim, scale, eff_tier);
     }
 
     const int n_splits = 16;
@@ -391,6 +394,24 @@ int orlm_fp8_paged_attn_decode_sparse(
         k_qsa_decode_stage2<<<grid2, 256, 0, s>>>(partial_o, partial_ml, gate_in, out_f32, nullptr, n_head, n_splits);
     }
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_fp8_paged_attn_decode_sparse(
+    orlm_cuda_ctx_t* ctx,
+    const float* q_in, const float* gate_in,
+    const uint8_t* kv_pool, int layer_idx, int n_layers,
+    const int32_t* page_table_dev,
+    const int32_t* top_blocks_dev,
+    float* out_f32,
+    float* scratch,
+    int M, int kv_len_start, const int32_t* kv_len_dev,
+    int n_head, int n_kv_head, int head_dim, float scale,
+    int block_topk, int compress_ratio, int force_sparse)
+{
+    return orlm_fp8_paged_attn_decode_sparse_tier(
+        ctx, q_in, gate_in, kv_pool, layer_idx, n_layers, page_table_dev, top_blocks_dev,
+        out_f32, scratch, M, kv_len_start, kv_len_dev, n_head, n_kv_head, head_dim, scale,
+        block_topk, compress_ratio, force_sparse ? 2 : 1);
 }
 
 int orlm_fp8_paged_attn_prefill_sparse(
