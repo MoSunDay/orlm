@@ -489,17 +489,19 @@ __global__ void k_moe_fp8_b128_down_decode(
     const float* sc_row = (row0 < N) ? (Sd + (size_t)(row0 >> 7) * n_kb) : nullptr;
 
     for (int k_base = 0; k_base < K; k_base += 512) {
-        const float4 xf = __ldg((const float4*)(xr + k_base) + tid);
-        const half2 h0 = __floats2half2_rn(xf.x, xf.y);
-        const half2 h1 = __floats2half2_rn(xf.z, xf.w);
-        uint2 pk;
-        pk.x = *reinterpret_cast<const uint32_t*>(&h0);
-        pk.y = *reinterpret_cast<const uint32_t*>(&h1);
-        ((uint2*)s_x)[tid] = pk;
+        if (k_base + tid * 4 < K) {
+            const float4 xf = __ldg((const float4*)(xr + k_base) + tid);
+            const half2 h0 = __floats2half2_rn(xf.x, xf.y);
+            const half2 h1 = __floats2half2_rn(xf.z, xf.w);
+            uint2 pk;
+            pk.x = *reinterpret_cast<const uint32_t*>(&h0);
+            pk.y = *reinterpret_cast<const uint32_t*>(&h1);
+            ((uint2*)s_x)[tid] = pk;
+        }
         __syncthreads();
 
-        if (row0 < N) {
-            const int kb = (k_base >> 7) + kb_in_warp;
+        const int kb = (k_base >> 7) + kb_in_warp;
+        if (row0 < N && kb < n_kb) {
             const float sc128 = sc_row[kb] * 128.0f;
             const int vidx = kb * 8 + vec_in_kb;
             const int s_off = (kb_in_warp * 128 + vec_in_kb * 16) >> 1;

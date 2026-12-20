@@ -50,7 +50,7 @@ pub fn readHttpRequest(allocator: std.mem.Allocator, stream: std.net.Stream) !Ht
     }
 
     const already = buf.items.len - header_end.?;
-    if (content_len > 64 * 1024 * 1024) return error.BodyTooLarge;
+    if (content_len > 128 * 1024 * 1024) return error.BodyTooLarge;
 
     const body = try allocator.alloc(u8, content_len);
     errdefer allocator.free(body);
@@ -143,6 +143,20 @@ pub fn extractContinueSession(obj: std.json.ObjectMap) bool {
     return false;
 }
 
+pub fn extractDynareasonPolicy(obj: std.json.ObjectMap) ?[]const u8 {
+    if (obj.get("dynareason_policy") orelse obj.get("kb_policy")) |v| {
+        if (v == .string and v.string.len > 0) return v.string;
+    }
+    if (obj.get("extra_body")) |eb| {
+        if (eb == .object) {
+            if (eb.object.get("dynareason_policy") orelse eb.object.get("kb_policy")) |v| {
+                if (v == .string and v.string.len > 0) return v.string;
+            }
+        }
+    }
+    return null;
+}
+
 pub fn extractSampling(obj: std.json.ObjectMap) sampler.SamplingParams {
     var sp = sampler.SamplingParams{};
     if (obj.get("temperature")) |v| {
@@ -167,6 +181,77 @@ pub fn extractSampling(obj: std.json.ObjectMap) sampler.SamplingParams {
     }
     if (obj.get("seed")) |v| {
         if (v == .integer and v.integer >= 0) sp.seed = @intCast(v.integer);
+    }
+    if (obj.get("presence_penalty")) |v| {
+        sp.presence_penalty = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.presence_penalty,
+        };
+    }
+    if (obj.get("repetition_penalty")) |v| {
+        sp.repetition_penalty = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.repetition_penalty,
+        };
+    }
+    if (obj.get("think_suppress")) |v| {
+        if (v == .bool) sp.think_suppress = v.bool;
+    }
+    if (obj.get("max_thinking_tokens") orelse obj.get("think_budget")) |v| {
+        if (v == .integer and v.integer > 0) sp.max_thinking_tokens = @intCast(v.integer);
+    }
+    if (obj.get("think_early_gap")) |v| {
+        sp.think_early_gap = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.think_early_gap,
+        };
+    }
+    if (obj.get("loop_probe_dryrun")) |v| {
+        if (v == .bool) sp.loop_probe_dryrun = v.bool;
+    }
+    if (obj.get("loop_margin_tau")) |v| {
+        sp.loop_margin_tau = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.loop_margin_tau,
+        };
+    }
+    if (obj.get("loop_entropy_tau")) |v| {
+        sp.loop_entropy_tau = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.loop_entropy_tau,
+        };
+    }
+    if (obj.get("loop_struct_margin_tau")) |v| {
+        sp.loop_struct_margin_tau = switch (v) {
+            .float => |f| @floatCast(f),
+            .integer => |n| @floatFromInt(n),
+            else => sp.loop_struct_margin_tau,
+        };
+    }
+    if (obj.get("loop_max_k")) |v| {
+        if (v == .integer and v.integer > 0 and v.integer <= 2) sp.loop_max_k = @intCast(v.integer);
+    }
+    if (obj.get("extra_body")) |eb| {
+        if (eb == .object) {
+            if (eb.object.get("think_suppress")) |v| {
+                if (v == .bool) sp.think_suppress = v.bool;
+            }
+            if (eb.object.get("max_thinking_tokens") orelse eb.object.get("think_budget")) |v| {
+                if (v == .integer and v.integer > 0) sp.max_thinking_tokens = @intCast(v.integer);
+            }
+            if (eb.object.get("think_early_gap")) |v| {
+                sp.think_early_gap = switch (v) {
+                    .float => |f| @floatCast(f),
+                    .integer => |n| @floatFromInt(n),
+                    else => sp.think_early_gap,
+                };
+            }
+        }
     }
     return sp;
 }

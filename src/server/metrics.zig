@@ -85,6 +85,11 @@ pub const MetricsRegistry = struct {
     model_switch_seconds_total: f64 = 0.0,
     last_model_switch_seconds: f64 = 0.0,
 
+    vision_tokens_total: u64 = 0,
+    vision_encode_seconds_total: f64 = 0.0,
+    vision_cache_hits_total: u64 = 0,
+    vision_cache_misses_total: u64 = 0,
+
     kv_salt: KvSaltSnapshot = .{},
 };
 
@@ -109,6 +114,21 @@ pub fn decInflight(reg: *MetricsRegistry) void {
     reg.mu.lock();
     defer reg.mu.unlock();
     if (reg.requests_inflight > 0) reg.requests_inflight -= 1;
+}
+
+pub fn getInflight(reg: *MetricsRegistry) i64 {
+    reg.mu.lock();
+    defer reg.mu.unlock();
+    return reg.requests_inflight;
+}
+
+pub fn recordVision(reg: *MetricsRegistry, vision_tokens: usize, encode_ms: f64, cache_hits: u64, cache_misses: u64) void {
+    reg.mu.lock();
+    defer reg.mu.unlock();
+    reg.vision_tokens_total += @as(u64, @intCast(vision_tokens));
+    reg.vision_encode_seconds_total += encode_ms / 1000.0;
+    reg.vision_cache_hits_total += cache_hits;
+    reg.vision_cache_misses_total += cache_misses;
 }
 
 pub fn recordModelSwitch(reg: *MetricsRegistry, switch_ms: f64, active_model: []const u8, snap_opt: ?KvSaltSnapshot) void {
@@ -415,6 +435,18 @@ pub fn formatPrometheus(reg: *MetricsRegistry, allocator: std.mem.Allocator) ![]
         \\# HELP orlm_cross_model_session_switches_total Total cross-model switches recorded across salt sessions.
         \\# TYPE orlm_cross_model_session_switches_total counter
         \\orlm_cross_model_session_switches_total {d}
+        \\# HELP orlm_vision_tokens_total Total multimodal visual tokens processed.
+        \\# TYPE orlm_vision_tokens_total counter
+        \\orlm_vision_tokens_total {d}
+        \\# HELP orlm_vision_encode_seconds_total Cumulative seconds spent in native ViT visual encoding.
+        \\# TYPE orlm_vision_encode_seconds_total counter
+        \\orlm_vision_encode_seconds_total {d:.6}
+        \\# HELP orlm_vision_cache_hits_total Total Vision Embedding LRU cache hits.
+        \\# TYPE orlm_vision_cache_hits_total counter
+        \\orlm_vision_cache_hits_total {d}
+        \\# HELP orlm_vision_cache_misses_total Total Vision Embedding LRU cache misses.
+        \\# TYPE orlm_vision_cache_misses_total counter
+        \\orlm_vision_cache_misses_total {d}
         \\
     , .{
         copy.kv_salt.models_registered,
@@ -425,6 +457,10 @@ pub fn formatPrometheus(reg: *MetricsRegistry, allocator: std.mem.Allocator) ![]
         copy.last_model_switch_seconds,
         copy.kv_salt.cross_model_sessions,
         copy.kv_salt.cross_model_session_switches_total,
+        copy.vision_tokens_total,
+        copy.vision_encode_seconds_total,
+        copy.vision_cache_hits_total,
+        copy.vision_cache_misses_total,
     });
 
     return buf.toOwnedSlice();

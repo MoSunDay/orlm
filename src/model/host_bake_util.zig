@@ -82,16 +82,23 @@ pub fn estimateStageBytes(
     if (upload_mtp_q4_head) {
         est_bytes[n_stages - 1] += vocab_size * (n_embd / 2) + vocab_size * (n_embd / 32) * 2 + 1024;
     }
+    const use_fp8_lm = fp8_lm_head and (vocab_size % 128) == 0 and (n_embd % 128) == 0;
+    if (safetensors.isTiedLmHead(st)) {
+        est_bytes[n_stages - 1] += if (use_fp8_lm and embed_t.dtype == .bf16)
+            (vocab_size * n_embd + (vocab_size / 128) * (n_embd / 128) * 4 + 512)
+        else
+            (safetensors.nBytes(embed_t) + 256);
+    }
     var tit = st.tensors.iterator();
     while (tit.next()) |ent| {
         const name = ent.key_ptr.*;
         const t = ent.value_ptr.*;
         const owner = stage_plan.tensorOwnerStage(name, stage_ranges, has_mtp) orelse continue;
         if (std.mem.eql(u8, name, "lm_head.weight")) {
-            est_bytes[owner] += if (fp8_lm_head and t.dtype == .bf16)
-                (vocab_size * n_embd + (vocab_size / 128) * (n_embd / 128) * 4)
+            est_bytes[owner] += if (use_fp8_lm and t.dtype == .bf16)
+                (vocab_size * n_embd + (vocab_size / 128) * (n_embd / 128) * 4 + 512)
             else
-                safetensors.nBytes(t);
+                (safetensors.nBytes(t) + 256);
             continue;
         }
         if (t.dtype == .bf16 and (std.mem.endsWith(u8, name, "weight_scale_inv") or

@@ -5,8 +5,18 @@ pub const SamplingParams = struct {
     top_k: i32 = 20,
     top_p: f32 = 0.95,
     min_p: f32 = 0.0,
+    presence_penalty: f32 = 0.0,
+    repetition_penalty: f32 = 1.0,
     max_tokens: usize = 256,
     seed: u64 = 42,
+    think_suppress: ?bool = null, // null = inherit engine CLI default
+    max_thinking_tokens: usize = 0, // 0 = auto
+    think_early_gap: f32 = 0.0, // <=0 = inherit engine default
+    loop_probe_dryrun: ?bool = null, // per-request Global Loop trigger dry-run telemetry
+    loop_margin_tau: f32 = 0.0, // <=0 = inherit engine default
+    loop_entropy_tau: f32 = 0.0, // <=0 = inherit engine default
+    loop_struct_margin_tau: f32 = 0.0, // <=0 = inherit engine default
+    loop_max_k: u8 = 0, // 0 = inherit engine default
 };
 
 pub const Sampler = struct {
@@ -43,6 +53,55 @@ pub fn argmax(logits: []const f32) i32 {
         }
     }
     return @intCast(best_i);
+}
+
+pub fn hasPenalties(params: SamplingParams) bool {
+    return params.presence_penalty != 0.0 or params.repetition_penalty != 1.0;
+}
+
+/// Pure in-place application of OpenAI presence_penalty & HF repetition_penalty
+/// over the last `window` generated tokens (deduplicated via small linear/open set).
+pub fn applyPenalties(logits: []f32, history: []const i32, params: SamplingParams) void {
+    if (!hasPenalties(params) or history.len == 0) return;
+    const win_len = @min(history.len, 256);
+    const slice = history[history.len - win_len ..];
+    var seen: [256]i32 = undefined;
+    var n_seen: usize = 0;
+    for (slice) |tid| {
+        if (tid < 0 or @as(usize, @intCast(tid)) >= logits.len) continue;
+        var dup = false;
+        for (seen[0..n_seen]) |s| {
+            if (s == tid) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        seen[n_seen] = tid;
+        n_seen += 1;
+        const idx: usize = @intCast(tid);
+        if (params.repetition_penalty != 1.0 and params.repetition_penalty > 0.0) {
+            if (logits[idx] > 0.0) {
+                logits[idx] /= params.repetition_penalty;
+            } else {
+                logits[idx] *= params.repetition_penalty;
+            }
+        }
+        if (params.presence_penalty != 0.0) {
+            logits[idx] -= params.presence_penalty;
+        }
+    }
+}
+
+pub fn thinkEndGap(logits: []const f32, think_end_id: i32) f32 {
+    if (think_end_id < 0 or @as(usize, @intCast(think_end_id)) >= logits.len) {
+        return std.math.inf(f32);
+    }
+    var best_v: f32 = -std.math.inf(f32);
+    for (logits) |v| {
+        if (v > best_v) best_v = v;
+    }
+    return best_v - logits[@intCast(think_end_id)];
 }
 
 fn candidateDesc(_: void, a: Candidate, b: Candidate) bool {

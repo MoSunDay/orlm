@@ -2,7 +2,7 @@
 
 From-scratch (`0 -> 1`) high-performance inference framework written in **Zig 0.14.1 + custom Volta (`sm_70`) CUDA kernels**, synthesizing architectural strengths from **vLLM** (PagedAttention, FP8 KV, Continuous Batching), **SGLang** (HiCache pinned-RAM offload, hybrid SSM checkpoints, canonical 1-token-delayed MTP), **llama.cpp** (zero-overhead native runtime), and **OpenCoder** (`cache_salt` / `prompt_cache_key` isolated sessions).
 
-Supports both **`Qwen/Qwen4-35B-A3B-FP8`** (1..4 GPU pipeline parallelism, Hyper-Connections, PLE, QSA sparse attention, 256-expert FP8 MoE + MTP-5) and **`Qwen/Qwen3.8-27B-FP8`** (official FP8 Block-128 Safetensors + GGUF) on **Tesla V100-SXM2-32GB**.
+Supports both **`Qwen/Qwen4-35B-A3B-FP8`** (2-GPU **Tensor + MoE-TP Parallelism `--parallel tp`** or 1..4 GPU PP `--parallel pp`, Hyper-Connections v2, PLE, QSA sparse attention, 256-expert FP8 MoE v2, Volta TC `wmma m8n32k16`, Global Context Review + MTP-8) and **`Qwen/Qwen3.8-27B-FP8`** (official FP8 Block-128 Safetensors + GGUF) on **Tesla V100-SXM2-32GB**.
 
 ---
 
@@ -38,40 +38,53 @@ Supports both **`Qwen/Qwen4-35B-A3B-FP8`** (1..4 GPU pipeline parallelism, Hyper
    - Automatic GPU-partition scheduler (`computeGpuPartitions`): models on disjoint GPUs stay co-resident and run in parallel; models sharing GPUs perform starvation-free drain + RAM→GPU fast swap while preserving all GPU-resident `salt_context` caches in a global `SharedSaltStore`.
    - Unified cross-model `SaltSession` (`cache_salt` / `prompt_cache_key` / `session_id`): records cross-model conversation history and model switch trajectory (`switches`, `last_model`), isolates per-model FP8-KV / Recurrent / QSA caches across swaps (`A → B → A` prefix reuse), supports `continue_session: true` incremental continuation, sticky `"model": "auto"` routing, and `GET/DELETE /sessions/<salt>`.
 
+8. **2-GPU Tensor + MoE-TP Parallelism (`--parallel tp`), Volta TC Microkernels & Zero-Bubble MTP-8 (`cuda/core/tp_allreduce*.cu*`, `cuda/fp8/`, `src/model/tp_*.zig`)**
+   - **CUDA-Graph-Safe 2-GPU AllReduce (`tp_allreduce.cu`)**: Auto-selects `DIRECT_P2P` (1000× CRC probed) / `ZERO_COPY_HOST` / `EVENT_BOUNCE`, with Volta `sm_70` coherent `st.global.wt` + `__threadfence_system()` + `ld.global.cv`, 128-bit `uint4` FP16 & FP8-E4M3 transport (`8.54 µs` 4KB / `10.90 µs` 24KB), and 32B/row Vocab-Parallel Argmax + Think-Probe reduction (`8.80 µs` graph p50).
+   - **Volta `sm_70` Tensor Core & Microkernel Suite**: `wmma m8n32k16` FP8/BF16 multi-row decode GEMV (`fp8_wmma_gemv.cu`), selective `--fp8-dense=safe`, 2-bucket MoE FP8 decode v2 (`moe_decode_v2*.cu`) with 2-stream fork-join DAG + fused `atomicAdd`, Split-K=32 WMMA Hyper-Connections v2 (`hyper_conn_v2.cu`), `float4`-coalesced GDN decode with per-context `ctx->d_sync_counters`, and 3-tier dynamic Paged/QSA attention.
+   - **Fused Trunk LM-Head + Online-EMA MTP-8 + Zero-Bubble Pipeline**: Single-pass fused BF16/FP8 `lm_head` + Argmax/Probe (`lm_head_fused.cu`), INT4-G32/FP8/BF16 MTP draft head (`--mtp-draft-quant`), `MAX_MTP_DRAFT=8` (`M=1..9`) online EMA latency-calibrated adaptive controller, GPU-resident embeddings, async split-PLE overlap, single contiguous pinned D2H, Batched CUDA Graphs (`tp_batch.zig`), and TP=2 Global Context Review (`global_loop.zig`) with fused `Q+Indexer` and zero-copy `h40`.
+9. **Native 4K (`3840×2160`) & 1080p (`1920×1080`) Multimodal Vision Engine (`src/vision/`, `cuda/vision/`)**
+   - **Qwen3.8 / Qwen4 27-Layer ViT (`sm_70` CUDA)**: Full native loader for all 333 BF16 `model.visual.*` tensors (converted on-load to Volta FP16 + F32 norms/biases, ~923 MiB on GPU-0, opt-out via `--no-vision`), 3D PatchEmbed + 2D bilinear `pos_embed[48×48]` + 2D Vision RoPE (`head_dim=72, rot_dim=36`), **`sm_70` WMMA O(N) Online-Softmax FlashAttention** (`48,896 B` SMEM, 0 N×N allocation — prevents 34.1 GB OOM at 4K `N=32,640` patches), `gelu_pytorch_tanh` MLP, and `2×2` Spatial PatchMerger.
+   - **Dynamic-Resolution `smart_resize` + 3D M-RoPE**: Native PNG/JPEG/BMP/PPM decoding (`src/vision/{png_decode,image_decode,resize}.zig`) with aspect-ratio-preserving `32px`-aligned dynamic resolution (`1080p -> 1920×1088 = 2,040` tokens; `4K -> 3840×2176 = 8,160` tokens; OpenAI `detail=low|auto|high|original`), 3D interleaved M-RoPE (`mrope_3d.cu`, `[24,20,20]` sections), and scalar `mrope_delta` offset so decode keeps full CUDA Graph + MTP speed.
+   - **Zero-Corruption Multimodal `cache_salt` & Host-RAM `VisionEmbedCache`**: Content-hash (`mm_hash[32]`) LRU cache (`--mm-cache-mb`, default `1024 MiB`) skips decode/resize/ViT on Turn-2+ hits; `SaltContext` tracks `CachedVisionSpan {start_pos, len, mm_hash}` and truncates cleanly on same-resolution different-image swaps (persisted across GPU ↔ Host ↔ Disk tiers). HTTP body limit raised to **128 MiB** for multi-image 4K payloads.
 ---
 
 ## Repository Structure
 
-Organized into high-cohesion domain modules with **all source files strictly `< 800` lines** (and new modules `< 400` lines), **pure data structs + top-level free functions** (Zig 0.14 data-oriented design, zero `class` / zero struct methods), and clean C ABI (`88` `orlm_*` symbols in `liborlm_cuda.a`):
+Organized into high-cohesion domain modules with **all source files strictly `<= 800` lines** (and all new modules `<= 400` lines), **pure data structs + top-level free functions** (Zig 0.14 data-oriented design, zero `class` / zero struct methods), and clean C ABI (`122` `orlm_*` symbols across `orlm_cuda.h` + `orlm_tp_cuda.h` in `liborlm_cuda.a`):
 
 ```text
 orlm/
 ├── build.zig
 ├── cuda/                        # Custom Volta sm_70 CUDA kernel library (liborlm_cuda.a)
 │   ├── Makefile                 # Parallel per-domain compilation
-│   ├── orlm_cuda.h              # Public C ABI header (88 exported symbols)
-│   ├── orlm_cuda_internal.cuh   # Internal CUDA runtime context & error helpers
-│   ├── core/                    # runtime.cu (+ orlm_cuda_h2d_staged), ops.cu
+│   ├── orlm_cuda.h              # Core public C ABI header
+│   ├── orlm_tp_cuda.h           # Decoupled TP=2, TC GEMV, MoE v2, Fused LM-Head & Batched C ABI header
+│   ├── orlm_cuda_internal.cuh   # Internal CUDA runtime context (+ per-ctx d_sync_counters)
+│   ├── core/                    # runtime.cu, ops.cu, tp_allreduce.cu, tp_allreduce_kernels.cuh
 │   ├── quant/                   # quant_tables.cuh, dequant.cu, gemv_dot.cuh, gemv.cu
-│   ├── fp8/                     # fp8_common.cuh, fp8_gemv.cu, bf16_gemv.cu, int4_lm_head.cu
+│   ├── fp8/                     # fp8_common.cuh, fp8_gemv.cu, bf16_gemv.cu, fp8_wmma_gemv.cu, lm_head_fused.cu, int4_lm_head.cu, int4_gemv.cu
 │   ├── attention/               # kv_common.cuh, kv_write.cu, paged_decode.cu, flash_prefill.cu, qsa_index.cu, qsa_attn.cu
 │   ├── deltanet/                # deltanet_internal.cuh, decode.cu, prefill_chunked.cu
-│   └── qwen4/                   # qwen4_common.cuh, hyper_conn.cu, ple.cu, moe_router.cu, moe_decode.cu, moe_prefill.cu, shared_expert.cu
+│   ├── vision/                  # vision_common.cuh, patch_embed.cu, vit_flash_attn.cu, vit_blocks.cu, mrope_3d.cu
+│   └── qwen4/                   # qwen4_common.cuh, hyper_conn.cu, hyper_conn_v2.cu, ple.cu, moe_router.cu,
+│                                # moe_decode.cu, moe_decode_v2.cu, moe_decode_v2_cm.cu, moe_prefill.cu, shared_expert.cu, loop_gate.cu
 ├── src/                         # Zig 0.14 pure-data structs + free-function modules
-│   ├── main.zig                 # CLI entrypoint (serve [single/multi-model] / verify / bench)
-│   ├── tests.zig                # Unit test suite (14 tests, CPU & CUDA-linked)
-│   ├── ffi/cuda.zig             # Typed Zig FFI over orlm_cuda.h
+│   ├── main.zig                 # CLI entrypoint (serve / verify / bench / tp-bench / dump-hidden / vision-dump)
+│   ├── tests.zig, tp_tests.zig  # CPU-only & TP unit test suites
+│   ├── ffi/                     # cuda.zig, vision_cuda.zig (typed FFI over orlm_cuda.h + orlm_tp_cuda.h + orlm_vision_cuda.h)
+│   ├── vision/                  # config, resize, png_decode, image_decode, openai_mm, mrope, mm_cache, loader, vit_forward, encoder, root
 │   ├── format/                  # gguf.zig, safetensors.zig
 │   ├── text/                    # tokenizer.zig, chat_template.zig
-│   ├── sampling/                # sampler.zig, adaptive_mtp.zig
+│   ├── sampling/                # sampler.zig, adaptive_mtp.zig, loop_trigger.zig, think_suppress.zig
 │   ├── cache/                   # kv_pool.zig, qsa_pool.zig, recurrent_slot.zig
 │   │   └── salt/                # root, arena, session, transcript, types, host_tier, disk_tier, manager
-│   ├── model/                   # root, types, stage_plan, model_spec, host_slab, host_relocate,
-│   │                            # host_bake_util, host_bake_st, host_image, fast_load, uploader,
-│   │                            # loader_safetensors, loader_gguf, init_runtime, cuda_graphs, ops,
-│   │                            # hyper_conn, attention, moe, trunk, mtp, generate, batch_forward, batch_seq
+│   ├── model/                   # root, types, stage_plan, tp_plan, tp_comm, tp_forward, tp_mtp, tp_batch,
+│   │                            # loader_tp_st, loader_safetensors, loader_gguf, init_runtime, cuda_graphs, ops,
+│   │                            # hyper_conn, attention, moe, trunk, trunk_exec, mtp, mtp_step, mtp_verify, global_loop,
+│   │                            # generate, batch_attn, batch_forward, batch_seq, host_* / fast_load / uploader
 │   └── server/                  # root, batch_policy, http, metrics, model_pool, scheduler, admin_handlers, handlers
-└── scripts/                     # bench_e2e.py, deploy_node03.sh, orlm_patrol.py, test_multimodel_salt.py
+└── scripts/                     # deploy_node03.sh, run_2x_v100_matrix.sh, bench_perf_250.py, verify_tp_parity.py,
+                                 # audit_repo_rules.py, orlm_patrol.py, test_multimodel_salt.py, bench_e2e.py
 ```
 
 ---
@@ -186,6 +199,22 @@ Verified on identical GPUs & CLI flags comparing the modularized Zig+CUDA build 
 
 ---
 
+### 5. TP=2 + Volta TC + MoE v2 + MTP-8 + Batched CUDA Graph + Global Context Review Report (`perf250`)
+
+All 15 implementation & single-GPU verification milestones (Initiatives `01–05`, commits `23d75fe..f2b7e66`) are verified on **`node03` GPU 2 (`Tesla PG503-216`, `sm_70`, 32 GB)** using real FP8 models (`Qwen3.8-27B-FP8`, 24.3 GB) and miniature Qwen4-MoE-FP8 (`V=248,320`, GDN + QSA + 16 FP8 experts + MTP + Global Loop).
+
+| Verified Subsystem (GPU 2 `sm_70`) | Metric / Gate | Verified Silicon Result |
+|---|---|---|
+| **TP=2 AllReduce & Vocab-Probe (`tp-bench`, 5000 iters)** | 24 KB FP16 CRC · 4 KB / 24 KB / 48 KB Graph p50 · Vocab-Probe M=6 | **`5000/5000` 0 bit errors** · **`8.54 µs` / `10.90 µs` / `13.15 µs`** · **`6/6` exact (`8.80 µs`)**, `0` timeouts |
+| **TP=2 Parity & 10K-Step Soak (`Qwen3.8-27B-FP8`, `--gpus 0,0 --parallel tp`)** | Golden-64 · Quicksort-256 · 5.8K NIAH · `cache_salt` · 10K Soak | **100% exact (`1.00`)** on all 3 parity prompts · `3,857` tok restored · **`10,048` tok / 49 reqs / `0` errors** |
+| **Volta TC WMMA + Fused LM-Head + MTP-8 + Zero-Bubble Pipeline (`Qwen3.8-27B-FP8` GPU 2)** | Quicksort-256 · 4K Context · `r2_sample_20` · `No-MTP` | **`94.17 tok/s`** Quicksort-256 (vs `76.53` baseline, **+23.0%**) · **`76.07 tok/s`** 4K · **`68.50 tok/s`** R2-20 · **`32.96 tok/s`** M=1 |
+| **TP=2 Continuous Batching + Batched CUDA Graph (`Qwen3.8-27B-FP8`, `conc=4`, `--no-mtp`)** | PP `conc=4` · TP=2 `conc=4` Graph vs Eager · `orlm_patrol.py` | PP **`84.86 tok/s`** (`2.84×` over `c=1`) · TP=2 **`77.96 tok/s`** (**+5.7%** vs eager `73.77`, p95 `-5.4%`) · **6/6 PASS**, `4/4` bit-exact |
+| **TP=2 Global Context Review + Fused `Q+Indexer` + Zero-Copy `h40` (`mini_qwen4`, `[2..4)`)** | Gate 1 Short Dense · Gate 2 Long-2100 QSA · Gate 3 Identity `KL=0` · Gate 4 Active MTP-3 | Gate 1 **`cos=0.999979, KL=5.98e-5, top5 exact`** · Gate 2 **`cos=0.999834, nan=0`** · Gate 3 **`KL=0.00` & 97/97B bit-exact** · Gate 4 **PP==TP=2 107/107B bit-exact** |
+
+> **2× Tesla V100-SXM2-32GB Live Matrix Status (TODO `6.1`)**: Because GPUs 0 & 1 on `node03` are occupied by an external `k3as-d` service (`port 9001`), live 2× V100 `Qwen4-35B-A3B-FP8` `250+ tok/s` benchmark numbers are intentionally not extrapolated here. Once GPUs 0 & 1 are idle (`< 256 MiB`), run `./scripts/run_2x_v100_matrix.sh` to execute the full Config A (lossless BF16 TP=2) & Config B (`--fp8-dense=safe` TP=2) matrix, `verify_tp_parity.py` 10K soak, and GPU-2 regressions.
+
+---
+
 ## Build, Deploy & Usage
 
 ### Build & Unit Tests
@@ -202,13 +231,18 @@ zig build -Doptimize=ReleaseFast
 ### Serve Examples
 
 ```bash
-# Qwen4-35B-A3B-FP8 on 2x V100-32GB (PP, MTP-5, Adaptive MTP, CUDA Graphs, Continuous Batching)
+# Qwen4-35B-A3B-FP8 on 2x V100-32GB (TP=2, Volta TC + MoE v2, MTP-8, Adaptive EMA, Batched CUDA Graphs)
 ./zig-out/bin/orlm serve \
   -m /opt/models/Qwen4-35B-A3B-FP8 \
-  --gpus 0,1 --host 0.0.0.0 --port 9001 \
-  --host-ram-gb 28 --max-contexts 10 \
-  --mtp-draft 5 --adaptive-mtp --cuda-graph --max-batch 4 \
+  --gpus 0,1 --parallel tp --tp-allreduce auto \
+  --host 0.0.0.0 --port 9001 --host-ram-gb 28 --max-contexts 10 \
+  --mtp-draft 8 --mtp-draft-quant=int4 --adaptive-mtp --cuda-graph --max-batch 4 \
   --spill-dir /opt/orlm/spill/qwen4
+
+# Optional: TP=2 AllReduce microbenchmark & full-repo compliance audit
+./zig-out/bin/orlm tp-bench --gpus 0,1 --iters 5000
+python3 scripts/audit_repo_rules.py --run-tests
+DRY_RUN=1 ./scripts/deploy_node03.sh root@node03
 
 # Qwen3.8-27B-FP8 on single V100-32GB (GPU 2)
 ./zig-out/bin/orlm serve \
@@ -243,13 +277,20 @@ python3 scripts/test_multimodel_salt.py --base http://127.0.0.1:9001 --model-a Q
 ### Key CLI Flags
 - `-m <spec>` (repeatable in `serve`): Model path or `[alias=]path[@gpus=0,1;mtp=5;no-mtp;fp8_dense;bf16_dense]`. Multiple `-m` flags enable Host-RAM pre-baking and fast GPU swapping.
 - `--default-model <id>`, `--lazy-gpu`, `--keep-in-ram`, `--pin-model-weights`: Control startup default GPU model, deferred GPU materialization, single-model Host-RAM caching, and pinned Host weight slabs.
-- `--gpu <id>` / `--gpus <id0,id1,...>`: Default single-GPU or multi-GPU pipeline parallelism (`1..4` GPUs).
-- `--mtp-draft <1..5>` / `--no-mtp`: Configure speculative draft depth or disable MTP (defaults automatically to `5` for Qwen4, `3` for Qwen3.8 in multi-model mode).
-- `--adaptive-mtp` (default) / `--fixed-mtp`: Enable/disable online acceptance-rate draft-length adaptation.
-- `--cuda-graph` (default) / `--no-cuda-graph`: Enable/disable CUDA Graph capture + startup pre-warming.
+- `--gpu <id>` / `--gpus <id0,id1,...>`: Single-GPU or multi-GPU device list (`1..4` GPUs).
+- `--parallel tp|pp` (default `pp` for compatibility; `tp` recommended for 2× V100 Qwen4): Select 2-GPU Tensor+MoE-TP parallelism or pipeline parallelism.
+- `--tp-allreduce auto|zerocopy|p2p|event` (default `auto`): Select 2-GPU AllReduce transport (`auto` probes 1000× Direct P2P CRC and falls back cleanly to Zero-Copy Host).
+- `--mtp-draft <1..8>` / `--no-mtp`: Configure speculative draft depth up to `M=9` (`d=8`) or disable MTP.
+- `--mtp-draft-quant=int4|fp8|bf16` (default `int4`): Precision of draft-only MTP head (`int4` INT4-G32 or `fp8`/`bf16`).
+- `--adaptive-mtp` (default) / `--fixed-mtp`: Enable/disable online EMA latency-calibrated adaptive draft-length controller.
+- `--cuda-graph` (default) / `--no-cuda-graph`: Enable/disable paired TP=2 / PP Trunk, MTP, Global Loop & Batched CUDA Graphs.
 - `--max-batch <1..6>` (default `4`): Max concurrent sequences for iteration-level continuous batching.
-- `--bf16-dense` (default) / `--fp8-dense`, `--bf16-lm-head`: Precision controls for Qwen4 dense projections and `lm_head`.
+- `--bf16-dense` / `--fp8-dense=off|safe|all`, `--bf16-lm-head`: Precision controls (`--fp8-dense=safe` keeps GDN/QSA sensitive projections in lossless BF16 while accelerating MoE/FFN/HC via FP8 TC).
+- `--global-loop-weights <path>`, `--think-suppress`, `--loop-probe-dryrun`, `--loop-force-all`: TP=2 / PP Global Context Review & Think Suppressor controls.
+- `--profile`, `--profile-json <path>`, `--deterministic-moe`: Per-operator microsecond profiling & deterministic verification modes.
 - `--host-ram-gb <N>`, `--max-contexts <N>`, `--spill-dir <path>`: Shared cross-model 3-tier `cache_salt` offload controls.
+- `--no-vision`, `--mm-cache-mb <N>`: Disable loading `model.visual.*` weights (`--no-vision` for zero extra VRAM on pure-text deployments) or configure the Host-RAM `VisionEmbedCache` LRU capacity in MiB (default `1024`).
+- `orlm vision-dump -m <dir> --image <path> --out <bin> [--gpu <id>]`: Run the 27-layer ViT encoder on a single image and dump raw FP32 merged embeddings for PyTorch numerical parity verification (`scripts/verify_vision_parity.py`).
 
 ### HTTP Endpoints (`:9001`, `:9003`)
 - `POST /v1/chat/completions` (non-streaming & async SSE streaming + `reasoning_content` split + `cache_salt` / `session_id` + `continue_session` + `"model": "auto"` sticky routing + `tools`)

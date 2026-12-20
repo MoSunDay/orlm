@@ -5,11 +5,22 @@ const recurrent_slot = @import("../cache/recurrent_slot.zig");
 const salt_cache = @import("../cache/salt/root.zig");
 const sampler = @import("../sampling/sampler.zig");
 const adaptive_mtp = @import("../sampling/adaptive_mtp.zig");
+const think_suppressor = @import("../sampling/think_suppressor.zig");
+const loop_trigger = @import("../sampling/loop_trigger.zig");
+const context_review = @import("../sampling/context_review.zig");
+const goal_anchor = @import("../sampling/goal_anchor.zig");
+const tokenizer = @import("../text/tokenizer.zig");
 const types = @import("types.zig");
 const ops = @import("ops.zig");
 const trunk = @import("trunk.zig");
 const mtp = @import("mtp.zig");
+const global_loop = @import("global_loop.zig");
+const context_inject = @import("context_inject.zig");
 const batch_forward = @import("batch_forward.zig");
+const mtp_step = @import("mtp_step.zig");
+const vision_mod = @import("../vision/root.zig");
+const dynareason_bank = @import("dynareason_bank.zig");
+const dynareason_gen = @import("dynareason_gen.zig");
 
 /// Acquire context, run chunked prefill, and emit token 0 for a Continuous Batching sequence.
 pub fn beginSeq(
@@ -20,21 +31,90 @@ pub fn beginSeq(
     allow_mtp: bool,
     sp: sampler.SamplingParams,
     stop_ids: []const i32,
+    tok_opt: ?*const tokenizer.Tokenizer,
     on_token_ctx: ?*anyopaque,
     on_token_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool,
     out_tokens: *std.ArrayList(i32),
 ) !types.ActiveSeq {
-    if (prompt_tokens.len == 0) return error.EmptyPrompt;
+    return beginSeqWithVision(self, prompt_tokens, &.{}, salt_opt, prefer_slot0, allow_mtp, sp, stop_ids, tok_opt, on_token_ctx, on_token_fn, out_tokens);
+}
+
+pub fn beginSeqWithVision(
+    self: *types.Engine,
+    prompt_tokens_in: []const i32,
+    images: []const vision_mod.ImageInput,
+    salt_opt: ?[]const u8,
+    prefer_slot0: bool,
+    allow_mtp: bool,
+    sp: sampler.SamplingParams,
+    stop_ids: []const i32,
+    tok_opt: ?*const tokenizer.Tokenizer,
+    on_token_ctx: ?*anyopaque,
+    on_token_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool,
+    out_tokens: *std.ArrayList(i32),
+) !types.ActiveSeq {
+    var dummy_gen: ?*dynareason_gen.ExpertGeneration = null;
+    defer if (dummy_gen) |dg| dynareason_gen.releaseGen(dg);
+    return beginSeqWithVisionAndGen(self, prompt_tokens_in, images, salt_opt, prefer_slot0, allow_mtp, sp, stop_ids, tok_opt, on_token_ctx, on_token_fn, out_tokens, &dummy_gen, null);
+}
+
+pub fn beginSeqWithVisionAndGen(
+    self: *types.Engine,
+    prompt_tokens_in: []const i32,
+    images: []const vision_mod.ImageInput,
+    salt_opt: ?[]const u8,
+    prefer_slot0: bool,
+    allow_mtp: bool,
+    sp: sampler.SamplingParams,
+    stop_ids: []const i32,
+    tok_opt: ?*const tokenizer.Tokenizer,
+    on_token_ctx: ?*anyopaque,
+    on_token_fn: ?*const fn (ctx: ?*anyopaque, tok_id: i32) bool,
+    out_tokens: *std.ArrayList(i32),
+    req_gen_ptr: *?*dynareason_gen.ExpertGeneration,
+    kb_policy_override: ?dynareason_gen.SessionKbPolicy,
+) !types.ActiveSeq {
+    if (prompt_tokens_in.len == 0) return error.EmptyPrompt;
     const last_st = &self.stages[self.stages.len - 1];
     cuda.bindThread(self.stages[0].cuda_ctx);
 
-    var stats = types.GenerateStats{ .prompt_tokens = prompt_tokens.len };
+    const max_kv_tokens = types.maxContextTokens(self);
+    var prep_vis: ?vision_mod.PreparedVision = null;
+    defer if (prep_vis) |*pv| vision_mod.encoder.deinitPreparedVision(pv);
+
+    if (images.len > 0) {
+        if (!self.vision.present) return error.VisionNotAvailable;
+        const cache_ptr: ?*vision_mod.VisionEmbedCache = if (self.vision_cache != null) &self.vision_cache.? else null;
+        prep_vis = try vision_mod.encoder.prepareMultimodalPrompt(
+            self.allocator,
+            &self.vision,
+            self.stages[0].cuda_ctx,
+            cache_ptr,
+            self.cfg.name,
+            prompt_tokens_in,
+            images,
+            @intCast(max_kv_tokens),
+            false,
+        );
+    }
+
+    const prompt_tokens: []const i32 = if (prep_vis) |*pv| pv.expanded_tokens else prompt_tokens_in;
+    const vis_cached_spans: []const salt_cache.CachedVisionSpan = if (prep_vis) |*pv| pv.cached_spans else &.{};
+    const mrope_delta: i32 = if (prep_vis) |*pv| pv.mrope_plan.mrope_delta else 0;
+
+    var stats = types.GenerateStats{
+        .prompt_tokens = prompt_tokens.len,
+        .vision_tokens = if (prep_vis) |*pv| pv.total_vision_tokens else 0,
+        .vision_encode_ms = if (prep_vis) |*pv| pv.vision_encode_ms else 0.0,
+        .vision_cache_hits = if (prep_vis) |*pv| pv.cache_hits else 0,
+        .vision_cache_misses = if (prep_vis) |*pv| pv.cache_misses else 0,
+    };
     const ev_before = self.salt_mgr.store.stats.total_evictions;
     const rs_before = self.salt_mgr.store.stats.total_restores;
     const drs_before = self.salt_mgr.store.stats.total_disk_restores;
     const t_ctx0 = std.time.microTimestamp();
 
-    const ctx = try salt_cache.acquireForBatch(&self.salt_mgr, salt_opt, prompt_tokens, prefer_slot0);
+    const ctx = try salt_cache.acquireForBatchWithVision(&self.salt_mgr, salt_opt, prompt_tokens, vis_cached_spans, prefer_slot0);
     errdefer salt_cache.finishRequest(&self.salt_mgr, ctx);
 
     const t_ctx1 = std.time.microTimestamp();
@@ -44,29 +124,55 @@ pub fn beginSeq(
     stats.salt_restored_from_host = (self.salt_mgr.store.stats.total_restores > rs_before) and !stats.salt_restored_from_disk;
 
     const slot_idx = ctx.rs_slot_idx orelse 0;
-    const cached_n = try salt_cache.matchPrefixOrReset(&self.salt_mgr, ctx, prompt_tokens);
+    if (self.dynareason) |dr| {
+        const eff_policy = kb_policy_override orelse dr.gen_mgr.session_policy;
+        if (req_gen_ptr.* == null) req_gen_ptr.* = dynareason_gen.acquireActiveGen(dr.gen_mgr);
+        if (ctx.has_pinned_kb and req_gen_ptr.* != null) {
+            const cur_g = req_gen_ptr.*.?;
+            if (!std.mem.eql(u8, ctx.pinned_kb_sha256[0..], cur_g.kb_sha256[0..])) {
+                if (eff_policy == .sticky) {
+                    if (dynareason_gen.acquireGenByKbSha(dr.gen_mgr, ctx.pinned_kb_sha256[0..])) |sticky_g| {
+                        dynareason_gen.releaseGen(cur_g);
+                        req_gen_ptr.* = sticky_g;
+                    } else {
+                        try salt_cache.resetContext(&self.salt_mgr, ctx);
+                    }
+                } else {
+                    try salt_cache.resetContext(&self.salt_mgr, ctx);
+                }
+            }
+        }
+        try dynareason_bank.bindGeneration(dr, req_gen_ptr.*.?);
+    }
+    const cached_n = try salt_cache.matchPrefixOrResetWithVision(&self.salt_mgr, ctx, prompt_tokens, vis_cached_spans);
+    if (self.dynareason != null and req_gen_ptr.* != null) {
+        ctx.pinned_kb_sha256 = req_gen_ptr.*.?.kb_sha256;
+        ctx.has_pinned_kb = true;
+    }
+    if (prep_vis != null) {
+        try salt_cache.setContextVisionMeta(ctx, vis_cached_spans, mrope_delta);
+    } else if (cached_n == 0) {
+        try salt_cache.setContextVisionMeta(ctx, &.{}, 0);
+    }
     stats.cached_tokens = cached_n;
     const new_prompt = prompt_tokens[cached_n..];
     stats.prefill_tokens = new_prompt.len;
 
-    const max_kv_tokens = types.maxContextTokens(self);
     if (prompt_tokens.len + types.MAX_VERIFY_M + 1 > max_kv_tokens) {
         return error.ContextLengthExceeded;
     }
     const eff_max_tokens: usize = @min(sp.max_tokens, max_kv_tokens - prompt_tokens.len - types.MAX_VERIFY_M);
 
-    if (!allow_mtp or slot_idx != 0) {
+    const is_multimodal = (prep_vis != null) or (ctx.mrope_delta != 0);
+    if (!allow_mtp or slot_idx != 0 or is_multimodal) {
         ctx.mtp_valid = false;
     }
-    const do_mtp = self.use_mtp and allow_mtp and slot_idx == 0 and ctx.mtp_valid;
+    const do_mtp = self.use_mtp and allow_mtp and !is_multimodal and slot_idx == 0 and ctx.mtp_valid;
 
     const init_pages_tokens = @min(max_kv_tokens, prompt_tokens.len + types.MAX_VERIFY_M + 16);
     try salt_cache.ensurePagesForTokens(&self.salt_mgr, ctx, init_pages_tokens);
     try ops.uploadPageTable(self, ctx);
 
-    const last_slot = &last_st.rs_slot;
-    const hc_dim: usize = gguf.hcDim(self.cfg);
-    const row_bytes = hc_dim * @sizeOf(f32);
     var smpl = sampler.init(sp.seed);
 
     var ckpt_target_pos: usize = 0;
@@ -84,6 +190,27 @@ pub fn beginSeq(
     }
 
     const t_pre0 = std.time.microTimestamp();
+    var const_embed_slices: ?[][]const u16 = null;
+    defer if (const_embed_slices) |s| self.allocator.free(s);
+    if (prep_vis) |*pv| {
+        const cs = try self.allocator.alloc([]const u16, pv.embeds_f16.len);
+        for (pv.embeds_f16, 0..) |sl, k| cs[k] = sl;
+        const_embed_slices = cs;
+        self.active_vision_prefill = .{
+            .spans = pv.spans,
+            .embeds_f16 = cs,
+            .pos_t = pv.mrope_plan.pos_t,
+            .pos_h = pv.mrope_plan.pos_h,
+            .pos_w = pv.mrope_plan.pos_w,
+            .mrope_section = .{
+                @intCast(self.vision.cfg.mrope_section[0]),
+                @intCast(self.vision.cfg.mrope_section[1]),
+                @intCast(self.vision.cfg.mrope_section[2]),
+            },
+        };
+    }
+    defer self.active_vision_prefill = null;
+
     var off: usize = 0;
     while (off < new_prompt.len) {
         const pos_start = cached_n + off;
@@ -103,13 +230,10 @@ pub fn beginSeq(
                     try mtp.forwardMtp(self, chunk_toks[1..chunk_len], null, last_st.d_h_nextn_batch, 0, null, false, null, false, false, null, true);
                 }
             } else {
-                try cuda.d2d(last_st.cuda_ctx, @ptrCast(last_st.d_mtp_h), @ptrCast(recurrent_slot.hNextnPtr(last_slot)), row_bytes);
-                if (chunk_len > 1) {
-                    try cuda.d2d(last_st.cuda_ctx, @ptrCast(last_st.d_mtp_h + hc_dim), @ptrCast(last_st.d_h_nextn_batch), (chunk_len - 1) * row_bytes);
-                }
+                try ops.prepMtpPrefillHAll(self, chunk_len);
                 try mtp.forwardMtp(self, chunk_toks, null, last_st.d_mtp_h, pos_start - 1, null, false, null, false, false, null, true);
             }
-            try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch + (chunk_len - 1) * hc_dim), row_bytes);
+            try ops.saveHNextnAll(self, chunk_len - 1);
         }
 
         off += chunk_len;
@@ -118,10 +242,56 @@ pub fn beginSeq(
         }
     }
 
-    const cur_tok = try ops.sampleFromDevLogits(self, &smpl, sp, 0);
+    const ts_cfg = think_suppressor.ThinkConfig{
+        .enabled = sp.think_suppress orelse self.think_suppress_default,
+        .think_start_id = if (tok_opt) |t| t.think_start_id else 248068,
+        .think_end_id = if (tok_opt) |t| t.think_end_id else 248069,
+        .max_think_tokens = if (sp.max_thinking_tokens > 0) sp.max_thinking_tokens else self.think_budget_default,
+        .early_exit_gap = if (sp.think_early_gap > 0.0) sp.think_early_gap else self.think_early_gap_default,
+    };
+    var think_state = think_suppressor.init(ts_cfg, prompt_tokens, eff_max_tokens);
+
+    var lt_cfg = self.loop_trigger_default;
+    if (sp.loop_probe_dryrun) |dr| {
+        lt_cfg.enabled = dr;
+        lt_cfg.dry_run = dr;
+    }
+    if (sp.loop_margin_tau > 0.0) lt_cfg.tau_margin = sp.loop_margin_tau;
+    if (sp.loop_entropy_tau > 0.0) lt_cfg.tau_entropy = sp.loop_entropy_tau;
+    if (sp.loop_struct_margin_tau > 0.0) lt_cfg.tau_struct_margin = sp.loop_struct_margin_tau;
+    if (sp.loop_max_k > 0) lt_cfg.max_k = sp.loop_max_k;
+    var loop_trigger_state = loop_trigger.init(lt_cfg);
+
+    const need_first_probe = (think_state.in_think and ts_cfg.enabled) or lt_cfg.enabled;
+    var first_res = try ops.sampleWithProbe(self, &smpl, sp, 0, &.{}, ts_cfg.think_end_id, need_first_probe);
+    if (lt_cfg.enabled) {
+        const dec = loop_trigger.decide(&loop_trigger_state, first_res.probe, first_res.token, think_state.in_think, ts_cfg.think_end_id, tok_opt);
+        if (self.global_loop.present and !lt_cfg.dry_run and dec.shouldReview()) {
+            try global_loop.runGlobalContextReview(
+                self,
+                last_st,
+                slot_idx,
+                prompt_tokens.len - 1,
+                prompt_tokens.len,
+                last_st.d_global_h20_batch,
+                last_st.d_global_h40_batch,
+                0,
+                dec.k_iters,
+            );
+            first_res = try ops.sampleWithProbe(self, &smpl, sp, 0, &.{}, ts_cfg.think_end_id, think_state.in_think and ts_cfg.enabled);
+        }
+    }
+    const cur_tok = think_suppressor.decideToken(&think_state, first_res.token, first_res.think_gap, tok_opt);
     try cuda.sync(last_st.cuda_ctx);
     const t_pre1 = std.time.microTimestamp();
     stats.prefill_ms = @as(f64, @floatFromInt(t_pre1 - t_pre0)) / 1000.0;
+
+    var ctx_review_state = context_review.init(self.ctx_review_default);
+    if (ctx_review_state.cfg.enabled) {
+        if (tok_opt) |tok| {
+            ctx_review_state.anchor = goal_anchor.extractFromPromptTokens(tok, self.allocator, prompt_tokens_in, is_multimodal);
+        }
+    }
 
     var seq = types.ActiveSeq{
         .ctx = ctx,
@@ -134,10 +304,15 @@ pub fn beginSeq(
         .t_dec0 = std.time.microTimestamp(),
         .mtp_active = do_mtp,
         .mtp_ctrl = adaptive_mtp.init(self.adaptive_mtp_enabled, self.mtp_draft_n, self.cfg.is_qwen4),
+        .think_state = think_state,
+        .loop_trigger_state = loop_trigger_state,
+        .ctx_review_state = ctx_review_state,
+        .tok_opt = tok_opt,
         .stats = stats,
         .on_token_ctx = on_token_ctx,
         .on_token_fn = on_token_fn,
         .out_tokens = out_tokens,
+        .pinned_gen = req_gen_ptr.*,
     };
     const ns = @min(stop_ids.len, seq.stop_ids.len);
     for (0..ns) |k| seq.stop_ids[k] = stop_ids[k];
@@ -177,10 +352,11 @@ pub fn stepSingleSeq(self: *types.Engine, seq: *types.ActiveSeq) !void {
         seq.finished = true;
         return;
     }
+    if (self.dynareason) |dr| {
+        if (seq.pinned_gen) |pg| try dynareason_bank.bindGeneration(dr, pg);
+    }
     const last_st = &self.stages[self.stages.len - 1];
     const last_slot = &last_st.rs_slot;
-    const hc_dim: usize = gguf.hcDim(self.cfg);
-    const row_bytes = hc_dim * @sizeOf(f32);
     const max_kv_tokens = types.maxContextTokens(self);
     const rem = seq.eff_max_tokens - seq.stats.generated_tokens;
 
@@ -193,226 +369,62 @@ pub fn stepSingleSeq(self: *types.Engine, seq: *types.ActiveSeq) !void {
     }
 
     if (seq.mtp_active and rem >= 2) {
-        const n_draft: usize = adaptive_mtp.nextDraft(&seq.mtp_ctrl, rem - 1);
-        var verify_toks: [types.MAX_VERIFY_M]i32 = undefined;
-        verify_toks[0] = seq.cur_tok;
-        const use_gpu_draft = (self.mtp_token_embd != null);
-        const dummy_one = [_]i32{0};
-        const mtp_qsa_idx: usize = last_st.qsa_count;
-        const is_greedy = (seq.sp.temperature <= 0.0 or seq.sp.top_k == 1);
-
-        if (seq.have_prefetched_draft0) {
-            if (!use_gpu_draft) verify_toks[1] = seq.prefetched_draft0;
-            seq.have_prefetched_draft0 = false;
-        } else {
-            const tok0 = [_]i32{seq.cur_tok};
-            try mtp.forwardMtp(
-                self,
-                &tok0,
-                null,
-                recurrent_slot.hNextnPtr(last_slot),
-                seq.cur_pos - 1,
-                null,
-                false,
-                last_st.d_mtp_h_draft,
-                true,
-                true,
-                if (use_gpu_draft) last_st.d_mtp_draft_ids else null,
-                true,
-            );
-            if (!use_gpu_draft) verify_toks[1] = try ops.argmaxLastStage(self, 0);
-        }
-
-        if (n_draft > 1) {
-            const can_mtp_draft_graph = self.use_cuda_graph and
-                !self.prof_enabled and
-                use_gpu_draft and
-                (seq.cur_pos + n_draft <= types.MAX_GRAPH_POS);
-            if (can_mtp_draft_graph) {
-                cuda.bindThread(last_st.cuda_ctx);
-                last_st.h_step_params[2] = @intCast(seq.cur_pos - 1);
-                try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_step_params + 2), @ptrCast(last_st.h_step_params + 2), @sizeOf(i32));
-                const mtp_is_sparse = gguf.hasQsa(self.cfg) and
-                    ((seq.cur_pos + n_draft - 1) / self.cfg.indexer_compress_ratio > self.cfg.indexer_budget / self.cfg.indexer_compress_ratio);
-                const gslot = &last_st.mtp_draft_graphs[n_draft][@intFromBool(mtp_is_sparse)];
-                if (gslot.* == null) {
-                    const g = try cuda.graphBegin(last_st.cuda_ctx);
-                    var ended = false;
-                    errdefer {
-                        if (!ended) cuda.graphEnd(last_st.cuda_ctx, g) catch {};
-                        cuda.graphDestroy(g);
-                    }
-                    if (gguf.hasQsa(self.cfg)) {
-                        try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)), @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)), last_slot.qsa_ring_layer_bytes);
-                    }
-                    for (1..n_draft) |d| {
-                        try mtp.forwardMtp(self, &dummy_one, last_st.d_mtp_draft_ids + (d - 1), last_st.d_mtp_h_draft, d, last_st.d_step_params + 2, mtp_is_sparse, last_st.d_mtp_h_draft, true, true, last_st.d_mtp_draft_ids + d, true);
-                    }
-                    if (gguf.hasQsa(self.cfg)) {
-                        try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)), @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)), last_slot.qsa_ring_layer_bytes);
-                    }
-                    ended = true;
-                    try cuda.graphEnd(last_st.cuda_ctx, g);
-                    gslot.* = g;
-                }
-                try cuda.graphLaunch(last_st.cuda_ctx, gslot.*.?);
-            } else {
-                if (gguf.hasQsa(self.cfg)) {
-                    try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)), @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)), last_slot.qsa_ring_layer_bytes);
-                }
-                for (1..n_draft) |d| {
-                    if (use_gpu_draft) {
-                        try mtp.forwardMtp(self, &dummy_one, last_st.d_mtp_draft_ids + (d - 1), last_st.d_mtp_h_draft, seq.cur_pos - 1 + d, null, false, last_st.d_mtp_h_draft, true, true, last_st.d_mtp_draft_ids + d, true);
-                    } else {
-                        const tok_arr = [_]i32{verify_toks[d]};
-                        try mtp.forwardMtp(self, &tok_arr, null, last_st.d_mtp_h_draft, seq.cur_pos - 1 + d, null, false, last_st.d_mtp_h_draft, true, true, null, true);
-                        verify_toks[1 + d] = try ops.argmaxLastStage(self, 0);
-                    }
-                }
-                if (gguf.hasQsa(self.cfg)) {
-                    try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)), @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)), last_slot.qsa_ring_layer_bytes);
-                }
-            }
-        }
-        if (use_gpu_draft) {
-            cuda.bindThread(last_st.cuda_ctx);
-            try cuda.d2h(last_st.cuda_ctx, @ptrCast(&verify_toks[1]), @ptrCast(last_st.d_mtp_draft_ids), n_draft * @sizeOf(i32));
-        }
-        seq.stats.draft_total += n_draft;
-
-        const m_ver = 1 + n_draft;
-        try trunk.forwardTrunk(self, seq.ctx, verify_toks[0..m_ver], seq.cur_pos, m_ver, true, seq.pending_replay_n, 1, seq.gdn_pend_phase);
-        seq.gdn_pend_phase ^= 1;
-
-        var n_acc_draft: usize = 0;
-        var bonus_tok: i32 = 0;
-        if (is_greedy) {
-            cuda.bindThread(last_st.cuda_ctx);
-            try cuda.check(cuda.c.orlm_argmax_f32(last_st.cuda_ctx, last_st.d_logits, last_st.d_argmax_out, @intCast(m_ver), @intCast(self.cfg.vocab_size)));
-            var target_preds: [types.MAX_VERIFY_M]i32 = undefined;
-            try cuda.d2h(last_st.cuda_ctx, @ptrCast(&target_preds), @ptrCast(last_st.d_argmax_out), m_ver * @sizeOf(i32));
-            while (n_acc_draft < n_draft) : (n_acc_draft += 1) {
-                if (target_preds[n_acc_draft] != verify_toks[1 + n_acc_draft]) break;
-            }
-            bonus_tok = target_preds[n_acc_draft];
-        } else {
-            const vocab = self.cfg.vocab_size;
-            var rejected = false;
-            for (0..n_draft) |k| {
-                try cuda.d2h(last_st.cuda_ctx, @ptrCast(self.h_logits.ptr), @ptrCast(last_st.d_logits + k * vocab), vocab * @sizeOf(f32));
-                const res = try sampler.verifyDraftOrResample(&seq.smpl, self.allocator, self.h_logits, verify_toks[1 + k], seq.sp);
-                if (res.accepted) {
-                    n_acc_draft += 1;
-                } else {
-                    bonus_tok = res.token;
-                    rejected = true;
-                    break;
-                }
-            }
-            if (!rejected) bonus_tok = try ops.sampleFromDevLogits(self, &seq.smpl, seq.sp, n_draft);
-        }
-        seq.stats.draft_accepted += n_acc_draft;
-        adaptive_mtp.observe(&seq.mtp_ctrl, n_draft, n_acc_draft);
-
-        var stopped = false;
-        var commit_acc: usize = 0;
-        for (0..n_acc_draft) |a| {
-            const t_id = verify_toks[1 + a];
-            try seq.out_tokens.append(t_id);
-            seq.stats.generated_tokens += 1;
-            if (seq.on_token_fn) |cb| {
-                if (!cb(seq.on_token_ctx, t_id)) {
-                    stopped = true;
-                    commit_acc = a;
-                    break;
-                }
-            }
-            if (types.isStopToken(t_id, types.stopsSlice(seq)) or seq.stats.generated_tokens >= seq.eff_max_tokens) {
-                stopped = true;
-                commit_acc = a;
-                break;
-            }
-            commit_acc = a + 1;
-        }
-        if (!stopped) {
-            commit_acc = n_acc_draft;
-            try seq.out_tokens.append(bonus_tok);
-            seq.stats.generated_tokens += 1;
-            if (seq.on_token_fn) |cb| {
-                if (!cb(seq.on_token_ctx, bonus_tok)) stopped = true;
-            }
-            if (types.isStopToken(bonus_tok, types.stopsSlice(seq)) or seq.stats.generated_tokens >= seq.eff_max_tokens) {
-                stopped = true;
-            }
-        }
-
-        const n_committed = 1 + commit_acc;
-        try mtp.commitSpeculativeStatesAll(self, seq.cur_pos, @intCast(n_committed));
-        seq.pending_replay_n = @intCast(n_committed);
-        try seq.ctx.tokens.appendSlice(verify_toks[0..n_committed]);
-        try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch + commit_acc * hc_dim), row_bytes);
-
-        const next_rem = seq.eff_max_tokens - seq.stats.generated_tokens;
-        if (!stopped and next_rem >= 2) {
-            var ext_toks: [types.MAX_VERIFY_M]i32 = undefined;
-            for (0..commit_acc) |a| ext_toks[a] = verify_toks[1 + a];
-            ext_toks[commit_acc] = bonus_tok;
-            const can_mtp_ext_graph = self.use_cuda_graph and
-                !self.prof_enabled and
-                use_gpu_draft and
-                (seq.cur_pos + n_committed <= types.MAX_GRAPH_POS);
-            if (can_mtp_ext_graph) {
-                cuda.bindThread(last_st.cuda_ctx);
-                for (0..n_committed) |k| last_st.h_step_params[4 + k] = ext_toks[k];
-                try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_tok_ids), @ptrCast(last_st.h_step_params + 4), n_committed * @sizeOf(i32));
-                last_st.h_step_params[3] = @intCast(seq.cur_pos);
-                try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_step_params + 3), @ptrCast(last_st.h_step_params + 3), @sizeOf(i32));
-                const ext_is_sparse = gguf.hasQsa(self.cfg) and
-                    ((seq.cur_pos + n_committed) / self.cfg.indexer_compress_ratio > self.cfg.indexer_budget / self.cfg.indexer_compress_ratio);
-                const gslot = &last_st.mtp_extend_graphs[n_committed][@intFromBool(ext_is_sparse)];
-                if (gslot.* == null) {
-                    const g = try cuda.graphBegin(last_st.cuda_ctx);
-                    var ended = false;
-                    errdefer {
-                        if (!ended) cuda.graphEnd(last_st.cuda_ctx, g) catch {};
-                        cuda.graphDestroy(g);
-                    }
-                    try mtp.forwardMtp(self, ext_toks[0..n_committed], last_st.d_tok_ids, last_st.d_h_nextn_batch, 0, last_st.d_step_params + 3, ext_is_sparse, last_st.d_mtp_h_draft, true, true, last_st.d_mtp_draft_ids, true);
-                    ended = true;
-                    try cuda.graphEnd(last_st.cuda_ctx, g);
-                    gslot.* = g;
-                }
-                try cuda.graphLaunch(last_st.cuda_ctx, gslot.*.?);
-            } else {
-                try mtp.forwardMtp(self, ext_toks[0..n_committed], null, last_st.d_h_nextn_batch, seq.cur_pos, null, false, last_st.d_mtp_h_draft, true, true, if (use_gpu_draft) last_st.d_mtp_draft_ids else null, true);
-                if (!use_gpu_draft) seq.prefetched_draft0 = try ops.argmaxLastStage(self, 0);
-            }
-            seq.have_prefetched_draft0 = true;
-        } else if (commit_acc > 0) {
-            try mtp.forwardMtp(self, verify_toks[1 .. 1 + commit_acc], null, last_st.d_h_nextn_batch, seq.cur_pos, null, false, null, false, false, null, true);
-        }
-
-        seq.cur_pos += n_committed;
-        seq.cur_tok = bonus_tok;
-        if (stopped) seq.finished = true;
+        try mtp_step.stepSingleSeqMtp(self, seq, rem);
     } else {
         const tok_arr = [_]i32{seq.cur_tok};
+        const pos_star = seq.cur_pos;
         const save_mtp = seq.mtp_active and seq.slot_idx == 0;
-        try trunk.forwardTrunk(self, seq.ctx, &tok_arr, seq.cur_pos, 1, save_mtp, seq.pending_replay_n, 0, seq.gdn_pend_phase);
+        const is_g = (seq.sp.temperature <= 0.0 or seq.sp.top_k == 1) and !(sampler.hasPenalties(seq.sp) and seq.out_tokens.items.len > 0);
+        try trunk.forwardTrunkFused(self, seq.ctx, &tok_arr, pos_star, 1, save_mtp, seq.pending_replay_n, 0, seq.gdn_pend_phase, is_g, seq.think_state.cfg.think_end_id);
         seq.pending_replay_n = 0;
 
         if (save_mtp) {
             if (!seq.have_prefetched_draft0) {
-                try mtp.forwardMtp(self, &tok_arr, null, recurrent_slot.hNextnPtr(last_slot), seq.cur_pos - 1, null, false, null, false, false, null, true);
+                try mtp.forwardMtp(self, &tok_arr, null, recurrent_slot.hNextnPtr(last_slot), pos_star - 1, null, false, null, false, false, null, true);
             }
             seq.have_prefetched_draft0 = false;
-            try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch), row_bytes);
+            try ops.saveHNextnAll(self, 0);
         }
 
         try seq.ctx.tokens.append(seq.cur_tok);
         seq.cur_pos += 1;
 
-        const next_tok = try ops.sampleFromDevLogits(self, &seq.smpl, seq.sp, 0);
+        const need_s_probe = (seq.think_state.in_think and seq.think_state.cfg.enabled) or seq.loop_trigger_state.cfg.enabled;
+        var sres = try ops.sampleWithProbe(
+            self,
+            &seq.smpl,
+            seq.sp,
+            0,
+            seq.out_tokens.items,
+            seq.think_state.cfg.think_end_id,
+            need_s_probe,
+        );
+        if (seq.loop_trigger_state.cfg.enabled) {
+            const dec = loop_trigger.decide(&seq.loop_trigger_state, sres.probe, sres.token, seq.think_state.in_think, seq.think_state.cfg.think_end_id, seq.tok_opt);
+            if (self.global_loop.present and !seq.loop_trigger_state.cfg.dry_run and dec.shouldReview()) {
+                try global_loop.runGlobalContextReview(
+                    self,
+                    last_st,
+                    seq.slot_idx,
+                    pos_star,
+                    seq.stats.prompt_tokens,
+                    last_st.d_global_h20_batch,
+                    if (save_mtp and self.cfg.is_qwen4) last_st.d_h_nextn_batch else last_st.d_global_h40_batch,
+                    0,
+                    dec.k_iters,
+                );
+                sres = try ops.sampleWithProbe(
+                    self,
+                    &seq.smpl,
+                    seq.sp,
+                    0,
+                    seq.out_tokens.items,
+                    seq.think_state.cfg.think_end_id,
+                    seq.think_state.in_think and seq.think_state.cfg.enabled,
+                );
+            }
+        }
+        const next_tok = context_inject.interceptCloseToken(self, seq, sres.token, sres.think_gap, rem);
         try seq.out_tokens.append(next_tok);
         seq.stats.generated_tokens += 1;
         seq.cur_tok = next_tok;
@@ -426,17 +438,37 @@ pub fn stepSingleSeq(self: *types.Engine, seq: *types.ActiveSeq) !void {
         if (types.isStopToken(next_tok, types.stopsSlice(seq)) or seq.stats.generated_tokens >= seq.eff_max_tokens) {
             seq.finished = true;
         }
+        try context_inject.maybeApplyStepReview(self, seq);
     }
 }
 
 /// Execute ONE batched decode iteration across `B >= 2` concurrent active sequences!
 pub fn stepBatchedSeqs(self: *types.Engine, seqs: []types.ActiveSeq) !void {
     const B = seqs.len;
+    if (self.dynareason) |dr| {
+        if (B > 0) {
+            if (seqs[0].pinned_gen) |pg| try dynareason_bank.bindGeneration(dr, pg);
+        }
+    }
     const max_kv_tokens = types.maxContextTokens(self);
+    var order: [types.MAX_BATCH]usize = undefined;
+    for (0..B) |i| order[i] = i;
+    var si: usize = 1;
+    while (si < B) : (si += 1) {
+        const key = order[si];
+        const key_slot = seqs[key].slot_idx;
+        var sj: usize = si;
+        while (sj > 0 and seqs[order[sj - 1]].slot_idx > key_slot) : (sj -= 1) {
+            order[sj] = order[sj - 1];
+        }
+        order[sj] = key;
+    }
+
     var inputs: [types.MAX_BATCH]types.BatchedSeqInput = undefined;
     var all_greedy = true;
 
-    for (seqs, 0..) |*seq, b| {
+    for (0..B) |b| {
+        const seq = &seqs[order[b]];
         if (seq.pending_replay_n > 0 or seq.mtp_active) {
             try flushSeqPending(self, seq);
         }
@@ -453,26 +485,87 @@ pub fn stepBatchedSeqs(self: *types.Engine, seqs: []types.ActiveSeq) !void {
             .token = seq.cur_tok,
             .pos = seq.cur_pos,
         };
-        if (!(seq.sp.temperature <= 0.0 or seq.sp.top_k == 1)) {
+        if (!(seq.sp.temperature <= 0.0 or seq.sp.top_k == 1) or sampler.hasPenalties(seq.sp) or (seq.think_state.in_think and seq.think_state.cfg.enabled) or seq.loop_trigger_state.cfg.enabled) {
             all_greedy = false;
         }
     }
 
-    try batch_forward.forwardTrunkBatched(self, inputs[0..B]);
+    try batch_forward.forwardTrunkBatchedFused(self, inputs[0..B], all_greedy);
 
     var next_toks: [types.MAX_BATCH]i32 = undefined;
     const last_st = &self.stages[self.stages.len - 1];
     if (all_greedy) {
-        cuda.bindThread(last_st.cuda_ctx);
-        try cuda.check(cuda.c.orlm_argmax_f32(last_st.cuda_ctx, last_st.d_logits, last_st.d_argmax_out, @intCast(B), @intCast(self.cfg.vocab_size)));
-        try cuda.d2h(last_st.cuda_ctx, @ptrCast(&next_toks), @ptrCast(last_st.d_argmax_out), B * @sizeOf(i32));
+        if (self.last_batch_fused) {
+            cuda.bindThread(last_st.cuda_ctx);
+            try cuda.d2h(last_st.cuda_ctx, @ptrCast(&next_toks), @ptrCast(last_st.d_argmax_out), B * @sizeOf(i32));
+        } else if (self.parallel_mode == .tp) {
+            for (0..B) |b| {
+                try ops.readLogitsRow(self, b, self.h_logits);
+                var best_id: i32 = 0;
+                var best_v: f32 = -std.math.inf(f32);
+                for (self.h_logits, 0..) |v, vid| {
+                    if (v > best_v) {
+                        best_v = v;
+                        best_id = @intCast(vid);
+                    }
+                }
+                next_toks[b] = best_id;
+            }
+        } else {
+            cuda.bindThread(last_st.cuda_ctx);
+            try cuda.check(cuda.c.orlm_argmax_f32(last_st.cuda_ctx, last_st.d_logits, last_st.d_argmax_out, @intCast(B), @intCast(self.cfg.vocab_size)));
+            try cuda.d2h(last_st.cuda_ctx, @ptrCast(&next_toks), @ptrCast(last_st.d_argmax_out), B * @sizeOf(i32));
+        }
+        for (0..B) |b| {
+            const seq = &seqs[order[b]];
+            next_toks[b] = think_suppressor.decideToken(&seq.think_state, next_toks[b], std.math.inf(f32), seq.tok_opt);
+        }
     } else {
-        for (seqs, 0..) |*seq, b| {
-            next_toks[b] = try ops.sampleFromDevLogits(self, &seq.smpl, seq.sp, b);
+        const hc_dim_b: usize = gguf.hcDim(self.cfg);
+        for (0..B) |b| {
+            const seq = &seqs[order[b]];
+            const need_bp = (seq.think_state.in_think and seq.think_state.cfg.enabled) or seq.loop_trigger_state.cfg.enabled;
+            var sres = try ops.sampleWithProbe(
+                self,
+                &seq.smpl,
+                seq.sp,
+                b,
+                seq.out_tokens.items,
+                seq.think_state.cfg.think_end_id,
+                need_bp,
+            );
+            if (seq.loop_trigger_state.cfg.enabled) {
+                const dec = loop_trigger.decide(&seq.loop_trigger_state, sres.probe, sres.token, seq.think_state.in_think, seq.think_state.cfg.think_end_id, seq.tok_opt);
+                if (self.global_loop.present and !seq.loop_trigger_state.cfg.dry_run and dec.shouldReview()) {
+                    try global_loop.runGlobalContextReview(
+                        self,
+                        last_st,
+                        seq.slot_idx,
+                        seq.cur_pos,
+                        seq.stats.prompt_tokens,
+                        last_st.d_global_h20_batch + b * hc_dim_b,
+                        last_st.d_global_h40_batch + b * hc_dim_b,
+                        b,
+                        dec.k_iters,
+                    );
+                    sres = try ops.sampleWithProbe(
+                        self,
+                        &seq.smpl,
+                        seq.sp,
+                        b,
+                        seq.out_tokens.items,
+                        seq.think_state.cfg.think_end_id,
+                        seq.think_state.in_think and seq.think_state.cfg.enabled,
+                    );
+                }
+            }
+            const rem_b = if (seq.eff_max_tokens > seq.stats.generated_tokens) seq.eff_max_tokens - seq.stats.generated_tokens else 0;
+            next_toks[b] = context_inject.interceptCloseToken(self, seq, sres.token, sres.think_gap, rem_b);
         }
     }
 
-    for (seqs, 0..) |*seq, b| {
+    for (0..B) |b| {
+        const seq = &seqs[order[b]];
         try seq.ctx.tokens.append(seq.cur_tok);
         seq.cur_pos += 1;
 
@@ -490,6 +583,7 @@ pub fn stepBatchedSeqs(self: *types.Engine, seqs: []types.ActiveSeq) !void {
         if (types.isStopToken(nt, types.stopsSlice(seq)) or seq.stats.generated_tokens >= seq.eff_max_tokens) {
             seq.finished = true;
         }
+        try context_inject.maybeApplyStepReview(self, seq);
     }
 }
 
@@ -507,5 +601,14 @@ pub fn retireSeq(self: *types.Engine, seq: *types.ActiveSeq) void {
         seq.stats.last_mtp_draft = seq.mtp_ctrl.cur_draft;
         seq.stats.avg_mtp_draft = adaptive_mtp.avgDraftLen(&seq.mtp_ctrl);
     }
+    seq.stats.think_tokens = seq.think_state.think_tokens;
+    seq.stats.think_suppressed = seq.think_state.suppressed;
+    seq.stats.think_suppress_reason = seq.think_state.reason;
+    seq.stats.loop_triggered_tokens = seq.loop_trigger_state.triggered_tokens;
+    seq.stats.loop_total_tokens = seq.loop_trigger_state.total_tokens;
+    seq.stats.loop_k2_tokens = seq.loop_trigger_state.k2_tokens;
+    seq.stats.loop_struct_tokens = seq.loop_trigger_state.struct_triggered_tokens;
+    seq.stats.avg_token_margin = loop_trigger.avgMargin(&seq.loop_trigger_state);
+    seq.stats.avg_token_entropy = loop_trigger.avgEntropy(&seq.loop_trigger_state);
     salt_cache.finishRequest(&self.salt_mgr, seq.ctx);
 }

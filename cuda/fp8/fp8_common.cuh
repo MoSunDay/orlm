@@ -18,3 +18,13 @@ static __device__ __forceinline__ float bf16_to_f32(uint16_t b) {
     return __uint_as_float(((uint32_t)b) << 16);
 }
 
+
+// Bit-exact 4x FP8 E4M3FN -> 2x half2 scaled by 1/256 (0 SMEM reads, exact for normals & subnormals)
+static __device__ __forceinline__ void orlm_fp8x4_to_half2x2_div256(
+    uint32_t u, uint32_t& out0, uint32_t& out1)
+{
+    const uint32_t lo = __byte_perm(u, 0u, 0x4140u);
+    const uint32_t hi = __byte_perm(u, 0u, 0x4342u);
+    out0 = ((lo & 0x00800080u) << 8) | ((lo & 0x007F007Fu) << 7);
+    out1 = ((hi & 0x00800080u) << 8) | ((hi & 0x007F007Fu) << 7);
+}

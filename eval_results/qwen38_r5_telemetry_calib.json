@@ -1,0 +1,50 @@
+{
+  "easy_ok": {
+    "n": 16,
+    "ent_p50": 0.3925,
+    "ent_p75": 0.469,
+    "ent_p90": 0.5775,
+    "ent_max": 0.6469,
+    "marg_p10": 4.582,
+    "marg_p50": 6.101,
+    "marg_min": 4.564,
+    "trig_pct_p50": 8.86,
+    "struct_p50": 0
+  },
+  "hard_ok": {
+    "n": 16,
+    "ent_p50": 0.3832,
+    "ent_p75": 0.5928,
+    "ent_p90": 0.657,
+    "ent_max": 0.7575,
+    "marg_p10": 4.295,
+    "marg_p50": 6.321,
+    "marg_min": 3.751,
+    "trig_pct_p50": 8.7,
+    "struct_p50": 0
+  },
+  "hard_fail_closed": {
+    "n": 12,
+    "ent_p50": 0.4686,
+    "ent_p75": 0.5545,
+    "ent_p90": 0.5929,
+    "ent_max": 0.7647,
+    "marg_p10": 4.693,
+    "marg_p50": 6.253,
+    "marg_min": 3.674,
+    "trig_pct_p50": 10.94,
+    "struct_p50": 0
+  },
+  "hard_fail_uncl": {
+    "n": 8,
+    "ent_p50": 0.5892,
+    "ent_p75": 0.6411,
+    "ent_p90": 0.6884,
+    "ent_max": 0.74,
+    "marg_p10": 3.767,
+    "marg_p50": 4.373,
+    "marg_min": 3.767,
+    "trig_pct_p50": 11.8,
+    "struct_p50": 0
+  }
+}

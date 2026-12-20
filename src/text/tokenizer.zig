@@ -1,16 +1,23 @@
 const std = @import("std");
 const gguf = @import("../format/gguf.zig");
+const muse_pretok = @import("../muse/pretokenize.zig");
+
+pub const PreTokMode = enum {
+    qwen,
+    o200k,
+};
 
 pub const SpecialTok = struct {
     text: []const u8,
     id: i32,
 };
 
-/// Exact Qwen3.5 / GPT-2 byte-level BPE tokenizer state.
+/// Exact Qwen3.5 / GPT-2 / Muse o200k byte-level BPE tokenizer state.
 pub const Tokenizer = struct {
     allocator: std.mem.Allocator,
     arena: ?std.heap.ArenaAllocator = null,
     owns_arrays: bool = false,
+    pre_tok_mode: PreTokMode = .qwen,
     tokens: [][]const u8,
     token_types: []i32,
     vocab_map: std.StringHashMap(i32),
@@ -26,6 +33,8 @@ pub const Tokenizer = struct {
     im_end_id: i32,
     think_start_id: i32,
     think_end_id: i32,
+    eot_id: i32 = -1,
+    eom_id: i32 = -1,
 };
 
 const Cat = enum {
@@ -228,6 +237,14 @@ pub fn initFromHfDir(allocator: std.mem.Allocator, dir_path: []const u8) !Tokeni
     var tok = try init(allocator, &dummy_gf);
     tok.arena = arena;
     tok.owns_arrays = true;
+    if (std.mem.indexOf(u8, raw, "\\\\p{N}{1,3}") != null or std.mem.indexOf(u8, raw, "\\p{N}{1,3}") != null) {
+        tok.pre_tok_mode = .o200k;
+    }
+    if (tok.vocab_map.get("<|begin_of_text|>")) |id| tok.bos_id = id;
+    if (tok.vocab_map.get("<|end_of_text|>")) |id| tok.eos_id = id;
+    if (tok.vocab_map.get("<|finetune_right_pad|>")) |id| tok.pad_id = id;
+    if (tok.vocab_map.get("<|eot|>")) |id| tok.eot_id = id;
+    if (tok.vocab_map.get("<|eom|>")) |id| tok.eom_id = id;
     return tok;
 }
 
@@ -404,6 +421,18 @@ fn isSpaceOrNewline(c: Cat) bool {
 
 fn encodePlain(tok: *const Tokenizer, allocator: std.mem.Allocator, text: []const u8, out: *std.ArrayList(i32)) !void {
     if (text.len == 0) return;
+
+    if (tok.pre_tok_mode == .o200k) {
+        var ranges = std.ArrayList([2]usize).init(allocator);
+        defer ranges.deinit();
+        try muse_pretok.splitO200k(allocator, text, &ranges);
+        var piece_buf = std.ArrayList(u8).init(allocator);
+        defer piece_buf.deinit();
+        for (ranges.items) |r| {
+            try bpeEncodePiece(tok, allocator, text[r[0]..r[1]], &piece_buf, out);
+        }
+        return;
+    }
 
     var cps = std.ArrayList(CpInfo).init(allocator);
     defer cps.deinit();

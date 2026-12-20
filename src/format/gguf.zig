@@ -91,6 +91,7 @@ pub const ModelConfig = struct {
     indexer_compress_ratio: u32 = 4,
     has_layer_types: bool = false,
     layer_types_mask: u64 = 0,
+    tie_word_embeddings: bool = false,
 };
 
 pub const GgufFile = struct {

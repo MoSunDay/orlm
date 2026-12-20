@@ -1,10 +1,12 @@
 #include "qwen4/qwen4_common.cuh"
+#include "fp8/fp8_common.cuh"
 #include <stdio.h>
 
 // ============================================================================
 // 5. Shared Expert & Fused Router+Shared-Gate Helpers (Volta SMEM-X + LDS.128 + __hfma2!)
 // ============================================================================
-__global__ void k_shared_expert_add(
+template <bool ADD>
+__global__ void k_shared_expert_apply(
     const float* __restrict__ shared_out,
     const float* __restrict__ shared_gate_logit,
     float* __restrict__ out_inout,
@@ -15,7 +17,8 @@ __global__ void k_shared_expert_add(
     if (idx >= total) return;
     const size_t m = idx / hidden_size;
     const float g = 1.0f / (1.0f + expf(-shared_gate_logit[m]));
-    out_inout[idx] += shared_out[idx] * g;
+    if constexpr (ADD) out_inout[idx] += shared_out[idx] * g;
+    else out_inout[idx] = shared_out[idx] * g;
 }
 
 // Fused MoE router_gate [n_experts, K] + shared_expert_gate [1, K] in 1 launch (257 CTAs x 256 threads!)
@@ -179,7 +182,7 @@ __global__ void k_bf16_gate_up_swiglu_h2(
 }
 
 // Fused BF16 shared_down [N=2048, K=512] + sigmoid(gate_logit[m]) * val added into y_inout!
-template <int M, int R>
+template <int M, int R, bool ADD>
 __global__ void k_bf16_gemv_h2_gated_add(
     const uint16_t* __restrict__ W_bf16,
     const float* __restrict__ x_f32,
@@ -260,7 +263,8 @@ __global__ void k_bf16_gemv_h2_gated_add(
                 for (int m = 0; m < M; ++m) {
                     const float val = orlm_warp_reduce_sum(acc[r][m]);
                     if (lane == 0) {
-                        y_inout[(size_t)m * N + row0 + r] += val * g_m[m];
+                        if constexpr (ADD) y_inout[(size_t)m * N + row0 + r] += val * g_m[m];
+                        else y_inout[(size_t)m * N + row0 + r] = val * g_m[m];
                     }
                 }
             }
@@ -268,8 +272,8 @@ __global__ void k_bf16_gemv_h2_gated_add(
     }
 }
 
-// Fused FP8 Block-128 shared_down [N=2048, K=512] + sigmoid(gate_logit[m]) * val added into y_inout!
-template <int M, int R>
+// Fused FP8 Block-128 shared_down [N=2048, K=512] + sigmoid(gate_logit[m]) * val (zero-LUT __byte_perm!)
+template <int M, int R, bool ADD>
 __global__ void k_fp8_b128_gemv_h2_gated_add(
     const uint8_t* __restrict__ W_fp8,
     const float* __restrict__ scales,
@@ -278,17 +282,11 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
     float* __restrict__ y_inout,
     int N, int K)
 {
-    const int warp = threadIdx.y;
-    const int lane = threadIdx.x;
-    const int tid  = warp * 32 + lane;
+    const int warp = threadIdx.y, lane = threadIdx.x, tid = warp * 32 + lane;
     const int row0 = (blockIdx.x * 4 + warp) * R;
-    const int n_kb = K >> 7;
-    const int kb_in_warp = lane >> 3;
-    const int vec_in_kb  = lane & 7;
+    const int n_kb = K >> 7, kb_in_warp = lane >> 3, vec_in_kb = lane & 7;
 
-    __shared__ alignas(16) uint16_t s_lut[256];
-    __shared__ alignas(16) half2    s_x[M][256];
-    ((uint32_t*)s_lut)[tid] = ((const uint32_t*)c_fp8_h16_div128)[tid];
+    __shared__ alignas(16) half2 s_x[M][256];
 
     float acc[R][M];
 #pragma unroll
@@ -302,8 +300,7 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
 #pragma unroll
         for (int m = 0; m < M; ++m) {
             const float4 xf = __ldg((const float4*)(x_f32 + (size_t)m * K + k_base) + tid);
-            const half2 h0 = __floats2half2_rn(xf.x, xf.y);
-            const half2 h1 = __floats2half2_rn(xf.z, xf.w);
+            const half2 h0 = __floats2half2_rn(xf.x, xf.y), h1 = __floats2half2_rn(xf.z, xf.w);
             uint2 pk; pk.x = *(const uint32_t*)&h0; pk.y = *(const uint32_t*)&h1;
             ((uint2*)s_x[m])[tid] = pk;
         }
@@ -311,7 +308,7 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
 
         if (row0 < N) {
             const int kb = (k_base >> 7) + kb_in_warp;
-            const float sc128 = sc_row[kb] * 128.0f;
+            const float sc256 = sc_row[kb] * 256.0f;
             const int vidx = kb * 8 + vec_in_kb;
             const int s_off = (kb_in_warp * 128 + vec_in_kb * 16) >> 1;
 
@@ -333,8 +330,8 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
 #pragma unroll
                 for (int r = 0; r < R; ++r) {
                     const uint32_t u = (c == 0) ? wr[r].x : ((c == 1) ? wr[r].y : ((c == 2) ? wr[r].z : wr[r].w));
-                    const uint32_t p0 = (uint32_t)s_lut[(u >>  0) & 0xFFu] | ((uint32_t)s_lut[(u >>  8) & 0xFFu] << 16);
-                    const uint32_t p1 = (uint32_t)s_lut[(u >> 16) & 0xFFu] | ((uint32_t)s_lut[(u >> 24) & 0xFFu] << 16);
+                    uint32_t p0, p1;
+                    orlm_fp8x4_to_half2x2_div256(u, p0, p1);
                     wh0[r] = *(const half2*)&p0;
                     wh1[r] = *(const half2*)&p1;
                 }
@@ -355,7 +352,7 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
 #pragma unroll
                 for (int m = 0; m < M; ++m) {
                     const float2 f = __half22float2(d_acc[r][m]);
-                    acc[r][m] += (f.x + f.y) * sc128;
+                    acc[r][m] += (f.x + f.y) * sc256;
                 }
         }
         if (k_base + 512 < K) __syncthreads();
@@ -373,7 +370,10 @@ __global__ void k_fp8_b128_gemv_h2_gated_add(
 #pragma unroll
                 for (int m = 0; m < M; ++m) {
                     const float val = orlm_warp_reduce_sum(acc[r][m]);
-                    if (lane == 0) y_inout[(size_t)m * N + row0 + r] += val * g_m[m];
+                    if (lane == 0) {
+                        if constexpr (ADD) y_inout[(size_t)m * N + row0 + r] += val * g_m[m];
+                        else y_inout[(size_t)m * N + row0 + r] = val * g_m[m];
+                    }
                 }
             }
         }
@@ -444,11 +444,69 @@ __global__ void k_bf16_gate_up_swiglu(
 }
 
 
+template <bool ADD>
+static int launch_bf16_gemv_gated(
+    orlm_cuda_ctx_t* ctx, const uint16_t* W_bf16, const float* x_f32,
+    const float* gate_logit, float* y_inout, int M, int N, int K)
+{
+    if (M > 6) {
+        for (int off = 0; off < M; off += 6) {
+            int c = (M - off < 6) ? (M - off) : 6;
+            int rc = launch_bf16_gemv_gated<ADD>(ctx, W_bf16, x_f32 + (size_t)off * K, gate_logit + off, y_inout + (size_t)off * N, c, N, K);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    cudaStream_t s = ctx->compute_stream;
+    dim3 block(32, 4), grid((N + 7) / 8);
+    switch (M) {
+        case 1: k_bf16_gemv_h2_gated_add<1, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+        case 2: k_bf16_gemv_h2_gated_add<2, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+        case 3: k_bf16_gemv_h2_gated_add<3, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+        case 4: k_bf16_gemv_h2_gated_add<4, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+        case 5: k_bf16_gemv_h2_gated_add<5, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+        case 6: k_bf16_gemv_h2_gated_add<6, 2, ADD><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+template <bool ADD>
+static int launch_fp8_b128_gemv_gated(
+    orlm_cuda_ctx_t* ctx, const uint8_t* W_fp8, const float* S_fp8, const float* x_f32,
+    const float* gate_logit, float* y_inout, int M, int N, int K)
+{
+    if (M > 6) {
+        for (int off = 0; off < M; off += 6) {
+            int c = (M - off < 6) ? (M - off) : 6;
+            int rc = launch_fp8_b128_gemv_gated<ADD>(ctx, W_fp8, S_fp8, x_f32 + (size_t)off * K, gate_logit + off, y_inout + (size_t)off * N, c, N, K);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    cudaStream_t s = ctx->compute_stream;
+    dim3 block(32, 4), grid((N + 7) / 8);
+    switch (M) {
+        case 1: k_fp8_b128_gemv_h2_gated_add<1, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+        case 2: k_fp8_b128_gemv_h2_gated_add<2, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+        case 3: k_fp8_b128_gemv_h2_gated_add<3, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+        case 4: k_fp8_b128_gemv_h2_gated_add<4, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+        case 5: k_fp8_b128_gemv_h2_gated_add<5, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+        case 6: k_fp8_b128_gemv_h2_gated_add<6, 2, ADD><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 extern "C" {
 
 int orlm_shared_expert_add(orlm_cuda_ctx_t* ctx, const float* shared_out, const float* shared_gate_logit, float* out_inout, int M, int hidden_size) {
     size_t total = (size_t)M * hidden_size;
-    k_shared_expert_add<<<(unsigned int)((total + 255) / 256), 256, 0, ctx->compute_stream>>>(shared_out, shared_gate_logit, out_inout, M, hidden_size);
+    k_shared_expert_apply<true><<<(unsigned int)((total + 255) / 256), 256, 0, ctx->compute_stream>>>(shared_out, shared_gate_logit, out_inout, M, hidden_size);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_shared_expert_write(orlm_cuda_ctx_t* ctx, const float* shared_out, const float* shared_gate_logit, float* out_dst, int M, int hidden_size) {
+    size_t total = (size_t)M * hidden_size;
+    k_shared_expert_apply<false><<<(unsigned int)((total + 255) / 256), 256, 0, ctx->compute_stream>>>(shared_out, shared_gate_logit, out_dst, M, hidden_size);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
@@ -519,68 +577,17 @@ int orlm_moe_router_and_shared_gate(
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
-int orlm_bf16_gemv_gated_add(
-    orlm_cuda_ctx_t* ctx,
-    const uint16_t* W_bf16,
-    const float* x_f32,
-    const float* gate_logit,
-    float* y_inout,
-    int M, int N, int K)
-{
-    if (M > 6) {
-        for (int off = 0; off < M; off += 6) {
-            int c = (M - off < 6) ? (M - off) : 6;
-            int rc = orlm_bf16_gemv_gated_add(
-                ctx, W_bf16, x_f32 + (size_t)off * K, gate_logit + off,
-                y_inout + (size_t)off * N, c, N, K);
-            if (rc != 0) return rc;
-        }
-        return 0;
-    }
-    cudaStream_t s = ctx->compute_stream;
-    dim3 block(32, 4);
-    dim3 grid((N + 7) / 8); // R=2 -> 8 rows/CTA -> 256 CTAs for N=2048!
-    switch (M) {
-        case 1: k_bf16_gemv_h2_gated_add<1, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-        case 2: k_bf16_gemv_h2_gated_add<2, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-        case 3: k_bf16_gemv_h2_gated_add<3, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-        case 4: k_bf16_gemv_h2_gated_add<4, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-        case 5: k_bf16_gemv_h2_gated_add<5, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-        case 6: k_bf16_gemv_h2_gated_add<6, 2><<<grid, block, 0, s>>>(W_bf16, x_f32, gate_logit, y_inout, N, K); break;
-    }
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+int orlm_bf16_gemv_gated_add(orlm_cuda_ctx_t* ctx, const uint16_t* W_bf16, const float* x_f32, const float* gate_logit, float* y_inout, int M, int N, int K) {
+    return launch_bf16_gemv_gated<true>(ctx, W_bf16, x_f32, gate_logit, y_inout, M, N, K);
 }
-
-int orlm_fp8_b128_gemv_gated_add(
-    orlm_cuda_ctx_t* ctx,
-    const uint8_t* W_fp8, const float* S_fp8,
-    const float* x_f32,
-    const float* gate_logit,
-    float* y_inout,
-    int M, int N, int K)
-{
-    if (M > 6) {
-        for (int off = 0; off < M; off += 6) {
-            int c = (M - off < 6) ? (M - off) : 6;
-            int rc = orlm_fp8_b128_gemv_gated_add(
-                ctx, W_fp8, S_fp8, x_f32 + (size_t)off * K, gate_logit + off,
-                y_inout + (size_t)off * N, c, N, K);
-            if (rc != 0) return rc;
-        }
-        return 0;
-    }
-    cudaStream_t s = ctx->compute_stream;
-    dim3 block(32, 4);
-    dim3 grid((N + 7) / 8); // R=2 -> 256 CTAs for N=2048!
-    switch (M) {
-        case 1: k_fp8_b128_gemv_h2_gated_add<1, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-        case 2: k_fp8_b128_gemv_h2_gated_add<2, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-        case 3: k_fp8_b128_gemv_h2_gated_add<3, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-        case 4: k_fp8_b128_gemv_h2_gated_add<4, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-        case 5: k_fp8_b128_gemv_h2_gated_add<5, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-        case 6: k_fp8_b128_gemv_h2_gated_add<6, 2><<<grid, block, 0, s>>>(W_fp8, S_fp8, x_f32, gate_logit, y_inout, N, K); break;
-    }
-    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+int orlm_bf16_gemv_gated_write(orlm_cuda_ctx_t* ctx, const uint16_t* W_bf16, const float* x_f32, const float* gate_logit, float* y_out, int M, int N, int K) {
+    return launch_bf16_gemv_gated<false>(ctx, W_bf16, x_f32, gate_logit, y_out, M, N, K);
+}
+int orlm_fp8_b128_gemv_gated_add(orlm_cuda_ctx_t* ctx, const uint8_t* W_fp8, const float* S_fp8, const float* x_f32, const float* gate_logit, float* y_inout, int M, int N, int K) {
+    return launch_fp8_b128_gemv_gated<true>(ctx, W_fp8, S_fp8, x_f32, gate_logit, y_inout, M, N, K);
+}
+int orlm_fp8_b128_gemv_gated_write(orlm_cuda_ctx_t* ctx, const uint8_t* W_fp8, const float* S_fp8, const float* x_f32, const float* gate_logit, float* y_out, int M, int N, int K) {
+    return launch_fp8_b128_gemv_gated<false>(ctx, W_fp8, S_fp8, x_f32, gate_logit, y_out, M, N, K);
 }
 
 } // extern "C"

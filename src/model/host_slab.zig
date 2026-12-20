@@ -93,6 +93,8 @@ pub const StageHostBaker = struct {
     alloc: std.mem.Allocator,
     st_dir: *const safetensors.SafetensorsDir,
     fp8_dense: bool = false,
+    fp8_dense_all: bool = false,
+    mtp_draft_quant: types.MtpDraftQuant = .bf16,
 };
 
 pub const StackedMoeProj = struct {
@@ -136,6 +138,10 @@ pub fn pushProj(b: *StageHostBaker, base_name: []const u8) !types.GpuTensor {
 
 pub fn pushProjDense(b: *StageHostBaker, base_name: []const u8) !types.GpuTensor {
     return pushProjOptFp8(b, base_name, b.fp8_dense);
+}
+
+pub fn pushProjDenseAll(b: *StageHostBaker, base_name: []const u8) !types.GpuTensor {
+    return pushProjOptFp8(b, base_name, b.fp8_dense_all);
 }
 
 pub fn pushProjOptFp8(b: *StageHostBaker, base_name: []const u8, quant_fp8: bool) !types.GpuTensor {
@@ -190,8 +196,8 @@ pub fn pushHyperConn(b: *StageHostBaker, base_name: []const u8, has_inject: bool
     var nb: [200]u8 = undefined;
     var hc = types.HyperConnWeights{
         .hc_norm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base_name}), true, false),
-        .down = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base_name})),
-        .up = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base_name})),
+        .down = try pushProjDenseAll(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base_name})),
+        .up = try pushProjDenseAll(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base_name})),
         .inject = null,
     };
     if (has_inject) {
@@ -205,7 +211,7 @@ pub fn pushQsa(b: *StageHostBaker, attn_prefix: []const u8, qsa_idx: usize) !typ
     return types.QsaWeights{
         .present = true,
         .qsa_idx = qsa_idx,
-        .index_qk_proj = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.indexer.index_qk_proj", .{attn_prefix})),
+        .index_qk_proj = try pushProjDenseAll(b, try std.fmt.bufPrint(&nb, "{s}.indexer.index_qk_proj", .{attn_prefix})),
         .q_layernorm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.indexer.q_layernorm.weight", .{attn_prefix}), true, false),
         .k_layernorm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.indexer.k_layernorm.weight", .{attn_prefix}), true, false),
     };
@@ -269,6 +275,93 @@ pub fn pushMoe(b: *StageHostBaker, mlp_prefix: []const u8, cfg: gguf.ModelConfig
         .shared_gate = try pushProjDense(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.gate_proj", .{mlp_prefix})),
         .shared_up = try pushProjDense(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.up_proj", .{mlp_prefix})),
         .shared_down = try pushProjDense(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.down_proj", .{mlp_prefix})),
+        .shared_expert_gate = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert_gate", .{mlp_prefix})),
+    };
+}
+
+pub fn pushProjMtp(b: *StageHostBaker, base_name: []const u8) !types.GpuTensor {
+    if (b.mtp_draft_quant == .bf16) return pushProj(b, base_name);
+    if (b.mtp_draft_quant == .fp8) return pushProjOptFp8(b, base_name, true);
+
+    var wname: [200]u8 = undefined;
+    var sname: [200]u8 = undefined;
+    const wn = try std.fmt.bufPrint(&wname, "{s}.weight", .{base_name});
+    const sn = try std.fmt.bufPrint(&sname, "{s}.weight_scale_inv", .{base_name});
+    const wt = safetensors.get(b.st_dir, wn) orelse {
+        std.debug.print("Missing tensor: {s}\n", .{wn});
+        return error.MissingTensor;
+    };
+    const n_rows = wt.shape[0];
+    const n_cols = wt.shape[1];
+    if ((n_cols & 31) != 0) return pushProjOptFp8(b, base_name, true);
+    const q4 = if (wt.dtype == .bf16)
+        try safetensors.quantizeBf16ToInt4G32(b.alloc, safetensors.getBytes(b.st_dir, wt), n_rows, n_cols)
+    else if (wt.dtype == .f8_e4m3) blk: {
+        const sc = try safetensors.readAsF32(b.st_dir, b.alloc, sn, false, false);
+        defer b.alloc.free(sc);
+        break :blk try safetensors.quantizeFp8B128ToInt4G32(b.alloc, safetensors.getBytes(b.st_dir, wt), sc, n_rows, n_cols);
+    } else return pushProj(b, base_name);
+    defer b.alloc.free(q4.q4);
+    defer b.alloc.free(q4.scales_f16);
+    const wp = try pushBytes(b, q4.q4);
+    const sp = try pushBytes(b, std.mem.sliceAsBytes(q4.scales_f16));
+    return .{
+        .ptr = wp,
+        .scales_ptr = @ptrCast(@alignCast(sp)),
+        .qtype = cuda.c.ORLM_TYPE_INT4_G32,
+        .n_rows = @intCast(n_rows),
+        .n_cols = @intCast(n_cols),
+    };
+}
+
+pub fn pushHyperConnMtp(b: *StageHostBaker, base_name: []const u8, has_inject: bool) !types.HyperConnWeights {
+    const q_fp8 = (b.mtp_draft_quant != .bf16);
+    var nb: [200]u8 = undefined;
+    var hc = types.HyperConnWeights{
+        .hc_norm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.hc_norm.weight", .{base_name}), true, false),
+        .down = try pushProjOptFp8(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_down", .{base_name}), q_fp8),
+        .up = try pushProjOptFp8(b, try std.fmt.bufPrint(&nb, "{s}.input_mix_weight_up", .{base_name}), q_fp8),
+        .inject = null,
+    };
+    if (has_inject) {
+        hc.inject = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.block_inject_weight", .{base_name}));
+    }
+    return hc;
+}
+
+pub fn pushQsaMtp(b: *StageHostBaker, attn_prefix: []const u8, qsa_idx: usize) !types.QsaWeights {
+    var nb: [200]u8 = undefined;
+    return types.QsaWeights{
+        .present = true,
+        .qsa_idx = qsa_idx,
+        .index_qk_proj = try pushProjMtp(b, try std.fmt.bufPrint(&nb, "{s}.indexer.index_qk_proj", .{attn_prefix})),
+        .q_layernorm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.indexer.q_layernorm.weight", .{attn_prefix}), true, false),
+        .k_layernorm = try pushF32Vec(b, try std.fmt.bufPrint(&nb, "{s}.indexer.k_layernorm.weight", .{attn_prefix}), true, false),
+    };
+}
+
+pub fn pushMoeMtp(b: *StageHostBaker, mlp_prefix: []const u8, cfg: gguf.ModelConfig) !types.MoeWeights {
+    const n_exp: usize = cfg.num_experts;
+    const n_inter: usize = cfg.moe_intermediate_size;
+    const n_embd: usize = cfg.embedding_length;
+    var nb: [200]u8 = undefined;
+
+    const gate_s = try pushStackedMoeProj(b, mlp_prefix, "gate_proj", n_exp, n_inter, n_embd);
+    const up_s = try pushStackedMoeProj(b, mlp_prefix, "up_proj", n_exp, n_inter, n_embd);
+    const down_s = try pushStackedMoeProj(b, mlp_prefix, "down_proj", n_exp, n_embd, n_inter);
+
+    return types.MoeWeights{
+        .present = true,
+        .router_gate = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.gate", .{mlp_prefix})),
+        .w_gate_all = gate_s.w,
+        .s_gate_all = gate_s.s,
+        .w_up_all = up_s.w,
+        .s_up_all = up_s.s,
+        .w_down_all = down_s.w,
+        .s_down_all = down_s.s,
+        .shared_gate = try pushProjMtp(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.gate_proj", .{mlp_prefix})),
+        .shared_up = try pushProjMtp(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.up_proj", .{mlp_prefix})),
+        .shared_down = try pushProjMtp(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert.down_proj", .{mlp_prefix})),
         .shared_expert_gate = try pushProj(b, try std.fmt.bufPrint(&nb, "{s}.shared_expert_gate", .{mlp_prefix})),
     };
 }

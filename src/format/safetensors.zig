@@ -15,7 +15,7 @@ pub const StTensor = struct {
     shard_idx: usize,
     dtype: StDtype,
     n_dims: usize,
-    shape: [4]usize,
+    shape: [5]usize,
     data_start: usize, // byte offset inside shard mmap
     data_end: usize,
 };
@@ -72,7 +72,7 @@ pub fn nBytes(t: StTensor) usize {
 
 pub fn nElems(t: StTensor) usize {
     var n: usize = 1;
-    for (0..t.n_dims) |i| n *= t.shape[i];
+    for (0..@min(t.n_dims, t.shape.len)) |i| n *= t.shape[i];
     return n;
 }
 
@@ -109,6 +109,16 @@ fn jsonStr(obj: std.json.ObjectMap, k: []const u8) ?[]const u8 {
         };
     }
     return null;
+}
+
+fn jsonBool(obj: std.json.ObjectMap, k: []const u8, def: bool) bool {
+    if (obj.get(k)) |v| {
+        return switch (v) {
+            .bool => |b| b,
+            else => def,
+        };
+    }
+    return def;
 }
 
 pub fn open(allocator: std.mem.Allocator, dir_path: []const u8) !SafetensorsDir {
@@ -199,11 +209,14 @@ fn loadConfigJson(st: *SafetensorsDir) !void {
     st.config.ssm_state_size = jsonU32(tc, "linear_key_head_dim", 128);
     st.config.ssm_group_count = jsonU32(tc, "linear_num_key_heads", 16);
     st.config.ssm_time_step_rank = jsonU32(tc, "linear_num_value_heads", if (is_qwen4) 32 else 48);
-    st.config.ssm_inner_size = st.config.ssm_time_step_rank * st.config.ssm_state_size;
+    const linear_v_dim = jsonU32(tc, "linear_value_head_dim", st.config.ssm_state_size);
+    st.config.ssm_inner_size = st.config.ssm_time_step_rank * linear_v_dim;
     st.config.vocab_size = jsonU32(tc, "vocab_size", 248320);
     st.config.bos_token_id = @intCast(jsonU32(tc, "bos_token_id", 248044));
     st.config.ngram_eos_token_id = @intCast(jsonU32(tc, "eos_token_id", 248044));
     st.config.eos_token_id = 248046;
+    const root_tie = jsonBool(root, "tie_word_embeddings", false);
+    st.config.tie_word_embeddings = jsonBool(tc, "tie_word_embeddings", root_tie);
 
     if (tc.get("layer_types")) |lt_val| {
         if (lt_val == .array) {
@@ -293,7 +306,6 @@ fn loadShard(st: *SafetensorsDir, path: []const u8) !void {
     while (it.next()) |entry| {
         const name = entry.key_ptr.*;
         if (std.mem.eql(u8, name, "__metadata__")) continue;
-        if (std.mem.indexOf(u8, name, "visual.") != null) continue;
 
         const obj = entry.value_ptr.*.object;
         const dtype_str = obj.get("dtype").?.string;
@@ -313,9 +325,9 @@ fn loadShard(st: *SafetensorsDir, path: []const u8) !void {
             .unknown;
 
         const shape_arr = obj.get("shape").?.array;
-        var shape: [4]usize = .{ 1, 1, 1, 1 };
+        var shape: [5]usize = .{ 1, 1, 1, 1, 1 };
         for (shape_arr.items, 0..) |sv, d| {
-            if (d < 4) shape[d] = @intCast(sv.integer);
+            if (d < 5) shape[d] = @intCast(sv.integer);
         }
         const offs = obj.get("data_offsets").?.array;
         const d0: usize = @intCast(offs.items[0].integer);
@@ -335,6 +347,22 @@ fn loadShard(st: *SafetensorsDir, path: []const u8) !void {
 
 pub fn get(st: *const SafetensorsDir, name: []const u8) ?StTensor {
     return st.tensors.get(name);
+}
+
+pub fn isTiedLmHead(st: *const SafetensorsDir) bool {
+    return get(st, "lm_head.weight") == null and st.config.tie_word_embeddings;
+}
+
+pub fn resolveLmHead(st: *const SafetensorsDir) ?StTensor {
+    if (get(st, "lm_head.weight")) |t| return t;
+    if (st.config.tie_word_embeddings) {
+        return get(st, "model.language_model.embed_tokens.weight");
+    }
+    return null;
+}
+
+pub fn lmHeadBaseName(st: *const SafetensorsDir) []const u8 {
+    return if (get(st, "lm_head.weight") != null) "lm_head" else "model.language_model.embed_tokens";
 }
 
 pub fn getBytes(st: *const SafetensorsDir, t: StTensor) []const u8 {
@@ -537,6 +565,95 @@ pub fn quantizeBf16ToInt4G32(allocator: std.mem.Allocator, bf16_raw: []const u8,
         };
         threads[t] = std.Thread.spawn(.{}, runInt4QuantWorker, .{w}) catch blk: {
             runInt4QuantWorker(w);
+            break :blk null;
+        };
+    }
+    for (threads) |th| {
+        if (th) |h| h.join();
+    }
+    return .{ .q4 = q4, .scales_f16 = scales_f16 };
+}
+
+const Fp8ToInt4Work = struct {
+    fp8_raw: []const u8,
+    scales_f32: []const f32,
+    q4: []u8,
+    scales_f16: []u16,
+    K: usize,
+    n_kb: usize,
+    n_grp: usize,
+    half_k: usize,
+    r_start: usize,
+    r_end: usize,
+};
+
+fn runFp8ToInt4Worker(w: Fp8ToInt4Work) void {
+    var vals: [32]f32 = undefined;
+    for (w.r_start..w.r_end) |r| {
+        const row_in = r * w.K;
+        const row_q4 = r * w.half_k;
+        const row_sc = r * w.n_grp;
+        const rb = r / 128;
+        for (0..w.n_grp) |g| {
+            const sc_b128 = w.scales_f32[rb * w.n_kb + (g / 4)];
+            const base = row_in + g * 32;
+            var amax: f32 = 0.0;
+            for (0..32) |i| {
+                const v = fp8E4M3ToF32(w.fp8_raw[base + i]) * sc_b128;
+                vals[i] = v;
+                const av = @abs(v);
+                if (av > amax) amax = av;
+            }
+            const sc_f16: f16 = @floatCast(amax / 7.0);
+            const sc_round: f32 = @floatCast(sc_f16);
+            const inv_sc: f32 = if (sc_round > 0.0) (1.0 / sc_round) else 0.0;
+            w.scales_f16[row_sc + g] = @bitCast(sc_f16);
+            const dst = row_q4 + g * 16;
+            for (0..16) |j| {
+                const lo = quantNibble(vals[j * 2], inv_sc);
+                const hi = quantNibble(vals[j * 2 + 1], inv_sc);
+                w.q4[dst + j] = lo | (hi << 4);
+            }
+        }
+    }
+}
+
+pub fn quantizeFp8B128ToInt4G32(
+    allocator: std.mem.Allocator,
+    fp8_raw: []const u8,
+    scales_f32: []const f32,
+    N: usize,
+    K: usize,
+) !Int4Quantized {
+    const n_grp = K / 32;
+    const half_k = K / 2;
+    const n_kb = K / 128;
+    const q4 = try allocator.alloc(u8, N * half_k);
+    errdefer allocator.free(q4);
+    const scales_f16 = try allocator.alloc(u16, N * n_grp);
+    errdefer allocator.free(scales_f16);
+
+    const n_threads: usize = @min(16, @max(1, N / 256));
+    var threads: [16]?std.Thread = [_]?std.Thread{null} ** 16;
+    const per = (N + n_threads - 1) / n_threads;
+    for (0..n_threads) |t| {
+        const s = t * per;
+        if (s >= N) break;
+        const e = @min(N, s + per);
+        const w = Fp8ToInt4Work{
+            .fp8_raw = fp8_raw,
+            .scales_f32 = scales_f32,
+            .q4 = q4,
+            .scales_f16 = scales_f16,
+            .K = K,
+            .n_kb = n_kb,
+            .n_grp = n_grp,
+            .half_k = half_k,
+            .r_start = s,
+            .r_end = e,
+        };
+        threads[t] = std.Thread.spawn(.{}, runFp8ToInt4Worker, .{w}) catch blk: {
+            runFp8ToInt4Worker(w);
             break :blk null;
         };
     }

@@ -31,6 +31,7 @@ pub fn attachToStore(
         for (ephemerals) |ep_opt| {
             if (ep_opt) |eph| {
                 eph.tokens.deinit();
+                eph.vision_spans.deinit();
                 eph.main_pages.deinit();
                 eph.mtp_pages.deinit();
                 allocator.free(eph.salt);
@@ -49,6 +50,7 @@ pub fn attachToStore(
             .salt = es,
             .model_id = em,
             .tokens = std.ArrayList(i32).init(allocator),
+            .vision_spans = std.ArrayList(session.CachedVisionSpan).init(allocator),
             .main_pages = std.ArrayList(i32).init(allocator),
             .mtp_pages = std.ArrayList(i32).init(allocator),
             .is_ephemeral = true,
@@ -93,6 +95,7 @@ pub fn deinit(mgr: *types.SaltContextManager) void {
     for (mgr.ephemerals) |ep_opt| {
         if (ep_opt) |eph| {
             eph.tokens.deinit();
+            eph.vision_spans.deinit();
             eph.main_pages.deinit();
             eph.mtp_pages.deinit();
             mgr.allocator.free(eph.salt);
@@ -118,6 +121,8 @@ pub fn evictAllGpuContexts(mgr: *types.SaltContextManager) !usize {
             if (eph.location == .gpu_resident) {
                 types.releaseGpuResources(mgr, eph);
                 eph.tokens.clearRetainingCapacity();
+                eph.vision_spans.clearRetainingCapacity();
+                eph.mrope_delta = 0;
                 eph.location = .empty;
             }
         }
@@ -145,6 +150,15 @@ fn ensureSlotAvailableLocked(mgr: *types.SaltContextManager, prefer_slot0: bool,
 }
 
 pub fn acquireForRequest(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, prompt_tokens: []const i32) !*types.SaltContext {
+    return acquireForRequestWithVision(mgr, salt_opt, prompt_tokens, &.{});
+}
+
+pub fn acquireForRequestWithVision(
+    mgr: *types.SaltContextManager,
+    salt_opt: ?[]const u8,
+    prompt_tokens: []const i32,
+    incoming_spans: []const session.CachedVisionSpan,
+) !*types.SaltContext {
     const salt = if (salt_opt) |s| std.mem.trim(u8, s, " \t\r\n") else "";
     {
         mgr.store.mu.lock();
@@ -160,10 +174,20 @@ pub fn acquireForRequest(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, 
             }
         }
     }
-    return acquireForBatch(mgr, salt_opt, prompt_tokens, true);
+    return acquireForBatchWithVision(mgr, salt_opt, prompt_tokens, incoming_spans, true);
 }
 
 pub fn acquireForBatch(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, prompt_tokens: []const i32, prefer_slot0: bool) !*types.SaltContext {
+    return acquireForBatchWithVision(mgr, salt_opt, prompt_tokens, &.{}, prefer_slot0);
+}
+
+pub fn acquireForBatchWithVision(
+    mgr: *types.SaltContextManager,
+    salt_opt: ?[]const u8,
+    prompt_tokens: []const i32,
+    incoming_spans: []const session.CachedVisionSpan,
+    prefer_slot0: bool,
+) !*types.SaltContext {
     mgr.store.mu.lock();
     defer mgr.store.mu.unlock();
 
@@ -176,6 +200,8 @@ pub fn acquireForBatch(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, pr
             if (eph.location == .gpu_resident and !mgr.rs_pinned[s]) {
                 types.releaseGpuResources(mgr, eph);
                 eph.tokens.clearRetainingCapacity();
+                eph.vision_spans.clearRetainingCapacity();
+                eph.mrope_delta = 0;
                 eph.location = .empty;
             }
         }
@@ -192,6 +218,8 @@ pub fn acquireForBatch(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, pr
         eph.last_access_tick = store.tick;
         eph.mtp_valid = (slot_idx == 0);
         eph.tokens.clearRetainingCapacity();
+        eph.vision_spans.clearRetainingCapacity();
+        eph.mrope_delta = 0;
         mgr.rs_pinned[slot_idx] = true;
         return eph;
     }
@@ -209,12 +237,12 @@ pub fn acquireForBatch(mgr: *types.SaltContextManager, salt_opt: ?[]const u8, pr
         },
         .host_evicted => {
             try ensureSlotAvailableLocked(mgr, prefer_slot0, ctx.salt);
-            try host_tier.restoreToGpuLocked(mgr, ctx, prompt_tokens);
+            try host_tier.restoreToGpuLocked(mgr, ctx, prompt_tokens, incoming_spans);
             mgr.rs_pinned[ctx.rs_slot_idx.?] = true;
         },
         .disk_evicted => {
             try ensureSlotAvailableLocked(mgr, prefer_slot0, ctx.salt);
-            try disk_tier.restoreFromDiskLocked(mgr, ctx, prompt_tokens);
+            try disk_tier.restoreFromDiskLocked(mgr, ctx, prompt_tokens, incoming_spans);
             mgr.rs_pinned[ctx.rs_slot_idx.?] = true;
         },
         .empty => {
@@ -254,7 +282,7 @@ pub fn ensurePagesForTokens(mgr: *types.SaltContextManager, ctx: *types.SaltCont
                 if (kv_pool.freeCount(mkv) == 0) {
                     if (!(try host_tier.evictLruUnpinnedLocked(mgr, ctx.salt))) return error.OutOfKvPages;
                 }
-                try ctx.mtp_pages.append(try kv_pool.allocPage(mkv));
+                try ctx.mtp_pages.append(try types.allocMtpPageAll(mgr));
             }
         }
     }
@@ -271,9 +299,9 @@ fn resetContextLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext) !
         for (mgr.stages) |st| kv_pool.freePages(st.main_kv, ctx.main_pages.items);
         ctx.main_pages.clearRetainingCapacity();
     }
-    if (mgr.mtp_kv) |mkv| {
+    if (mgr.mtp_kv != null) {
         if (ctx.mtp_pages.items.len > 0) {
-            kv_pool.freePages(mkv, ctx.mtp_pages.items);
+            types.freeMtpPagesAll(mgr, ctx.mtp_pages.items);
             ctx.mtp_pages.clearRetainingCapacity();
         }
     }
@@ -282,6 +310,9 @@ fn resetContextLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext) !
         ctx.mtp_valid = (si == 0);
     }
     ctx.tokens.clearRetainingCapacity();
+    ctx.vision_spans.clearRetainingCapacity();
+    ctx.mrope_delta = 0;
+    ctx.has_pinned_kb = false;
     if (ctx.ckpt_span.size > 0) {
         arena.free(&mgr.store.host_arena, ctx.ckpt_span);
         ctx.ckpt_span = .{ .offset = 0, .size = 0 };
@@ -292,12 +323,23 @@ fn resetContextLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext) !
 }
 
 pub fn matchPrefixOrReset(mgr: *types.SaltContextManager, ctx: *types.SaltContext, prompt_tokens: []const i32) !usize {
+    return matchPrefixOrResetWithVision(mgr, ctx, prompt_tokens, &.{});
+}
+
+pub fn matchPrefixOrResetWithVision(
+    mgr: *types.SaltContextManager,
+    ctx: *types.SaltContext,
+    prompt_tokens: []const i32,
+    incoming_spans: []const session.CachedVisionSpan,
+) !usize {
     mgr.store.mu.lock();
     defer mgr.store.mu.unlock();
     const store = mgr.store;
 
     if (ctx.tokens.items.len > 0 and prompt_tokens.len > ctx.tokens.items.len) {
-        if (std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len])) {
+        if (std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]) and
+            session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.tokens.items.len))
+        {
             const hit = ctx.tokens.items.len;
             store.stats.salt_prefix_hits += 1;
             store.stats.salt_prefix_tokens_saved += hit;
@@ -306,7 +348,8 @@ pub fn matchPrefixOrReset(mgr: *types.SaltContextManager, ctx: *types.SaltContex
     }
     if (ctx.ckpt_token_len > 0 and ctx.ckpt_span.size > 0 and
         prompt_tokens.len > ctx.ckpt_token_len and ctx.tokens.items.len >= ctx.ckpt_token_len and
-        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]))
+        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]) and
+        session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.ckpt_token_len))
     {
         if (ctx.rs_slot_idx) |si| {
             const ckpt_ptr = arena.slicePtr(&store.host_arena, ctx.ckpt_span);
@@ -323,13 +366,14 @@ pub fn matchPrefixOrReset(mgr: *types.SaltContextManager, ctx: *types.SaltContex
             for (mgr.stages) |st| kv_pool.freePages(st.main_kv, ctx.main_pages.items[keep_pages..]);
             ctx.main_pages.shrinkRetainingCapacity(keep_pages);
         }
-        if (mgr.mtp_kv) |mkv| {
+        if (mgr.mtp_kv != null) {
             if (ctx.mtp_pages.items.len > keep_pages) {
-                kv_pool.freePages(mkv, ctx.mtp_pages.items[keep_pages..]);
+                types.freeMtpPagesAll(mgr, ctx.mtp_pages.items[keep_pages..]);
                 ctx.mtp_pages.shrinkRetainingCapacity(keep_pages);
             }
         }
         ctx.tokens.shrinkRetainingCapacity(ctx.ckpt_token_len);
+        session.trimVisionSpans(&ctx.vision_spans, ctx.ckpt_token_len);
         const hit = ctx.ckpt_token_len;
         store.stats.salt_prefix_hits += 1;
         store.stats.salt_prefix_tokens_saved += hit;
@@ -348,6 +392,8 @@ pub fn finishRequest(mgr: *types.SaltContextManager, ctx: *types.SaltContext) vo
     if (ctx.is_ephemeral) {
         types.releaseGpuResources(mgr, ctx);
         ctx.tokens.clearRetainingCapacity();
+        ctx.vision_spans.clearRetainingCapacity();
+        ctx.mrope_delta = 0;
         ctx.location = .empty;
     }
 }

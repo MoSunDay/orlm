@@ -6,6 +6,7 @@ const host_slab = @import("host_slab.zig");
 const host_relocate = @import("host_relocate.zig");
 const host_image = @import("host_image.zig");
 const init_runtime = @import("init_runtime.zig");
+const vision_mod = @import("../vision/root.zig");
 
 pub const MAX_POOL_GPUS: usize = 8;
 pub const STAGE_CHUNK_BYTES: usize = 32 * 1024 * 1024; // 32 MiB double-buffered pinned bounce
@@ -232,6 +233,17 @@ pub fn materializeEngine(
     opts.owns_cuda_ctxs = false;
     opts.owns_ple_shards = false;
 
+    var vision_w = vision_mod.VisionWeights{};
+    errdefer if (vision_w.present) vision_mod.loader.deinitVisionWeights(&vision_w);
+    if (!opts.disable_vision) {
+        if (image.st_opt) |*st_ref| {
+            const vis_cfg = vision_mod.config.loadVisionConfigFromDir(allocator, st_ref.dir_path);
+            if (vis_cfg.present) {
+                vision_w = try vision_mod.loader.loadVisionWeights(allocator, st_ref, cuda_ctxs[0], gpu_ids[0], vis_cfg);
+            }
+        }
+    }
+
     const eng = try init_runtime.finishInit(
         self,
         allocator,
@@ -252,6 +264,9 @@ pub fn materializeEngine(
         output_lm_head,
         mtp_lm_head_q4,
         ple,
+        .{},
+        .{},
+        vision_w,
         layers,
         mtp,
         image.gdn_head_grouped,

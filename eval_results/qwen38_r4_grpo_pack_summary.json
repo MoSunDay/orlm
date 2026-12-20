@@ -1,0 +1,25 @@
+{
+  "mixed_win_lose_groups": 109,
+  "val_groups": 12,
+  "val_samples": 34,
+  "train_samples": 253,
+  "win_samples": 113,
+  "lose_samples": 117,
+  "anchor_samples": 57,
+  "skipped_len": 11,
+  "total_tokens": 398954,
+  "est_h48_gb": 3.8,
+  "groups_by_ds": {
+    "BFCL-Hard-train": 17,
+    "SuperGPQA-Hard-train": 28,
+    "MMLU-Pro-val": 4,
+    "MathHard-Olympiad": 8,
+    "MBPP-train": 20,
+    "MathHard-aime25": 5,
+    "MathHard-smt25": 10,
+    "MathHard-brumo25": 7,
+    "ARC-Easy-train": 1,
+    "BFCL-v3-train": 6,
+    "MATH-train": 3
+  }
+}

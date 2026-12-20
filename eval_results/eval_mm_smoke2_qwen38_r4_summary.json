@@ -1,0 +1,63 @@
+{
+  "overall": {
+    "n": 2,
+    "correct": 1,
+    "accuracy_pct": 50.0,
+    "unclosed_think": 0,
+    "avg_think_tokens": 411.5,
+    "avg_completion_tokens": 567.5,
+    "avg_wall_ms": 32219.2,
+    "total_wall_s": 64.44,
+    "avg_decode_tps": 26.51,
+    "meta_chatter_hits": 2,
+    "rep_6grams": 0,
+    "think_suppressed_count": 0,
+    "loop_triggered_tokens": 94,
+    "loop_total_tokens": 1135,
+    "loop_k2_tokens": 0,
+    "loop_trigger_pct": 8.28
+  },
+  "by_tier": {
+    "hard": {
+      "n": 2,
+      "correct": 1,
+      "accuracy_pct": 50.0,
+      "unclosed_think": 0,
+      "avg_think_tokens": 411.5,
+      "avg_completion_tokens": 567.5,
+      "avg_wall_ms": 32219.2,
+      "total_wall_s": 64.44,
+      "avg_decode_tps": 26.51,
+      "meta_chatter_hits": 2,
+      "rep_6grams": 0,
+      "think_suppressed_count": 0,
+      "loop_triggered_tokens": 94,
+      "loop_total_tokens": 1135,
+      "loop_k2_tokens": 0,
+      "loop_trigger_pct": 8.28
+    }
+  },
+  "by_dataset": {
+    "MMMU-Pro-Vision": {
+      "n": 2,
+      "correct": 1,
+      "accuracy_pct": 50.0,
+      "unclosed_think": 0,
+      "avg_think_tokens": 411.5,
+      "avg_completion_tokens": 567.5,
+      "avg_wall_ms": 32219.2,
+      "total_wall_s": 64.44,
+      "avg_decode_tps": 26.51,
+      "meta_chatter_hits": 2,
+      "rep_6grams": 0,
+      "think_suppressed_count": 0,
+      "loop_triggered_tokens": 94,
+      "loop_total_tokens": 1135,
+      "loop_k2_tokens": 0,
+      "loop_trigger_pct": 8.28
+    }
+  },
+  "label": "qwen38_r4_mm_smoke2",
+  "max_tokens": 4096,
+  "wall_elapsed_s": 64.47
+}

@@ -1,0 +1,475 @@
+{
+  "generated_at": "2026-12-20T18:19:26+0800",
+  "preview_urls": {
+    "gallery": "http://192.168.31.36:8765/",
+    "muse_glimmer_1_5": "http://192.168.31.36:8765/muse/index.html",
+    "qwen38_27b": "http://192.168.31.36:8765/qwen38/pelican.html",
+    "qwen4_35b_a3b": "http://192.168.31.36:8765/qwen4/pelican-riding.html",
+    "compare_png": "http://192.168.31.36:8765/pelican_compare_3models.png"
+  },
+  "hardware_efficiency": {
+    "Muse-Glimmer-1.5-30B-INT4": {
+      "params": "30B Dense (Official fractional_q4 INT4, gs=256) + DFlash-2 MTP-15",
+      "gpus_v100": 1,
+      "disk_gb": 16.12,
+      "vram_gb_32k": 16.4,
+      "vram_gb_128k": 18.89,
+      "cold_load_s": 5.4,
+      "eval_r2_avg_tps": 127.83,
+      "tps_per_v100_eval": 127.83,
+      "bench_avg_tps": 155.55,
+      "peak_tps": 304.35,
+      "ctx_4k_tps": 138.66,
+      "prefix_kv_cache": false,
+      "multimodal_vision": false
+    },
+    "Qwen3.8-27B-FP8": {
+      "params": "27B Dense FP8 + MTP-8 (INT4 draft) + R5 GRPO Loop + Clean-KV",
+      "gpus_v100": 1,
+      "disk_gb": 29.0,
+      "vram_gb_prod": 31.6,
+      "eval_r2_avg_tps": 64.34,
+      "tps_per_v100_eval": 64.34,
+      "easy_avg_tps": 71.73,
+      "prefix_kv_cache": true,
+      "multimodal_vision": true
+    },
+    "Qwen4-35B-A3B-FP8": {
+      "params": "35B-A3B MoE FP8 + MTP-8 (INT4 draft) + R3 GRPO Loop + Clean-KV (2x PP)",
+      "gpus_v100": 2,
+      "disk_gb": 57.0,
+      "vram_gb_prod_total": 60.0,
+      "eval_r2_avg_tps": 153.72,
+      "tps_per_v100_eval": 76.86,
+      "peak_tps": 192.82,
+      "ctx_4k_tps": 155.02,
+      "ctx_32k_tps": 157.22,
+      "prefix_kv_cache": true,
+      "multimodal_vision": true
+    }
+  },
+  "eval_r2_100_headline": {
+    "Muse-Glimmer-1.5-30B-INT4": {
+      "overall": {
+        "n": 100,
+        "correct": 84,
+        "accuracy_pct": 84.0,
+        "unclosed_think": 5,
+        "avg_think_tokens": 1614.6,
+        "avg_completion_tokens": 2247.8,
+        "avg_wall_ms": 29324.8,
+        "total_wall_s": 2932.48,
+        "avg_decode_tps": 127.83,
+        "think_suppressed_count": 70,
+        "review_ran_count": 38
+      },
+      "by_tier": {
+        "easy": {
+          "n": 50,
+          "correct": 49,
+          "accuracy_pct": 98.0,
+          "unclosed_think": 0,
+          "avg_think_tokens": 429.2,
+          "avg_completion_tokens": 514.9,
+          "avg_wall_ms": 4811.8,
+          "total_wall_s": 240.59,
+          "avg_decode_tps": 149.66,
+          "think_suppressed_count": 44,
+          "review_ran_count": 8
+        },
+        "hard": {
+          "n": 50,
+          "correct": 35,
+          "accuracy_pct": 70.0,
+          "unclosed_think": 5,
+          "avg_think_tokens": 2800.0,
+          "avg_completion_tokens": 3980.8,
+          "avg_wall_ms": 53837.8,
+          "total_wall_s": 2691.89,
+          "avg_decode_tps": 106.0,
+          "think_suppressed_count": 26,
+          "review_ran_count": 30
+        }
+      },
+      "by_dataset_acc": {
+        "ARC-Easy": 100.0,
+        "BFCL-Hard": 66.67,
+        "CodeContests": 66.67,
+        "GSM8K": 100.0,
+        "HMMT-2025": 75.0,
+        "HumanEval-Easy": 100.0,
+        "MATH-Easy": 90.0,
+        "SuperGPQA-Hard": 71.43
+      },
+      "by_dataset_tps": {
+        "ARC-Easy": 160.62,
+        "BFCL-Hard": 132.89,
+        "CodeContests": 80.15,
+        "GSM8K": 153.92,
+        "HMMT-2025": 99.12,
+        "HumanEval-Easy": 135.75,
+        "MATH-Easy": 145.02,
+        "SuperGPQA-Hard": 111.01
+      }
+    },
+    "Qwen3.8-27B-FP8": {
+      "overall": {
+        "n": 100,
+        "correct": 81,
+        "accuracy_pct": 81.0,
+        "unclosed_think": 0,
+        "avg_think_tokens": 3901.4,
+        "avg_completion_tokens": 4503.2,
+        "avg_wall_ms": 87244.3,
+        "total_wall_s": 8724.43,
+        "avg_decode_tps": 64.34,
+        "meta_chatter_hits": 15,
+        "rep_6grams": 2900,
+        "think_suppressed_count": 29,
+        "loop_triggered_tokens": 19078,
+        "loop_total_tokens": 450318,
+        "loop_k2_tokens": 0,
+        "loop_trigger_pct": 4.24,
+        "avg_vision_tokens": 0.0,
+        "avg_vision_encode_ms": 0.0,
+        "vision_cache_hits": 0
+      },
+      "by_tier": {
+        "easy": {
+          "n": 50,
+          "correct": 46,
+          "accuracy_pct": 92.0,
+          "unclosed_think": 0,
+          "avg_think_tokens": 813.6,
+          "avg_completion_tokens": 913.4,
+          "avg_wall_ms": 15727.4,
+          "total_wall_s": 786.37,
+          "avg_decode_tps": 71.73,
+          "meta_chatter_hits": 0,
+          "rep_6grams": 618,
+          "think_suppressed_count": 3,
+          "loop_triggered_tokens": 1801,
+          "loop_total_tokens": 45671,
+          "loop_k2_tokens": 0,
+          "loop_trigger_pct": 3.94,
+          "avg_vision_tokens": 0.0,
+          "avg_vision_encode_ms": 0.0,
+          "vision_cache_hits": 0
+        },
+        "hard": {
+          "n": 50,
+          "correct": 35,
+          "accuracy_pct": 70.0,
+          "unclosed_think": 0,
+          "avg_think_tokens": 6989.2,
+          "avg_completion_tokens": 8092.9,
+          "avg_wall_ms": 158761.2,
+          "total_wall_s": 7938.06,
+          "avg_decode_tps": 56.95,
+          "meta_chatter_hits": 15,
+          "rep_6grams": 2282,
+          "think_suppressed_count": 26,
+          "loop_triggered_tokens": 17277,
+          "loop_total_tokens": 404647,
+          "loop_k2_tokens": 0,
+          "loop_trigger_pct": 4.27,
+          "avg_vision_tokens": 0.0,
+          "avg_vision_encode_ms": 0.0,
+          "vision_cache_hits": 0
+        }
+      },
+      "by_dataset_acc": {
+        "ARC-Easy": 100.0,
+        "GSM8K": 92.86,
+        "MATH-Easy": 90.0,
+        "HumanEval-Easy": 83.33,
+        "HMMT-2025": 58.33,
+        "SuperGPQA-Hard": 85.71,
+        "BFCL-Hard": 66.67,
+        "CodeContests": 66.67
+      },
+      "by_dataset_tps": {
+        "ARC-Easy": 72.61,
+        "GSM8K": 76.09,
+        "MATH-Easy": 78.09,
+        "HumanEval-Easy": 60.33,
+        "HMMT-2025": 51.8,
+        "SuperGPQA-Hard": 55.4,
+        "BFCL-Hard": 77.76,
+        "CodeContests": 43.11
+      }
+    },
+    "Qwen4-35B-A3B-FP8": {
+      "overall": {
+        "n": 100,
+        "correct": 84,
+        "accuracy_pct": 84.0,
+        "unclosed_think": 0,
+        "avg_think_tokens": 3969.1,
+        "avg_completion_tokens": 4613.1,
+        "avg_wall_ms": 34177.3,
+        "total_wall_s": 3417.73,
+        "avg_decode_tps": 153.72,
+        "meta_chatter_hits": 57,
+        "rep_6grams": 4608,
+        "think_suppressed_count": 42,
+        "loop_triggered_tokens": 11805,
+        "loop_total_tokens": 461311,
+        "loop_k2_tokens": 0,
+        "loop_trigger_pct": 2.56
+      },
+      "by_tier": {
+        "easy": {
+          "n": 50,
+          "correct": 48,
+          "accuracy_pct": 96.0,
+          "unclosed_think": 0,
+          "avg_think_tokens": 216.4,
+          "avg_completion_tokens": 419.7,
+          "avg_wall_ms": 3323.6,
+          "total_wall_s": 166.18,
+          "avg_decode_tps": 157.41,
+          "meta_chatter_hits": 0,
+          "rep_6grams": 95,
+          "think_suppressed_count": 13,
+          "loop_triggered_tokens": 308,
+          "loop_total_tokens": 20983,
+          "loop_k2_tokens": 0,
+          "loop_trigger_pct": 1.47
+        },
+        "hard": {
+          "n": 50,
+          "correct": 36,
+          "accuracy_pct": 72.0,
+          "unclosed_think": 0,
+          "avg_think_tokens": 7721.8,
+          "avg_completion_tokens": 8806.6,
+          "avg_wall_ms": 65031.0,
+          "total_wall_s": 3251.55,
+          "avg_decode_tps": 150.03,
+          "meta_chatter_hits": 57,
+          "rep_6grams": 4513,
+          "think_suppressed_count": 29,
+          "loop_triggered_tokens": 11497,
+          "loop_total_tokens": 440328,
+          "loop_k2_tokens": 0,
+          "loop_trigger_pct": 2.61
+        }
+      },
+      "by_dataset_acc": {
+        "ARC-Easy": 100.0,
+        "GSM8K": 92.86,
+        "MATH-Easy": 90.0,
+        "HumanEval-Easy": 100.0,
+        "HMMT-2025": 75.0,
+        "SuperGPQA-Hard": 92.86,
+        "BFCL-Hard": 75.0,
+        "CodeContests": 41.67
+      },
+      "by_dataset_tps": {
+        "ARC-Easy": 115.37,
+        "GSM8K": 170.02,
+        "MATH-Easy": 175.1,
+        "HumanEval-Easy": 177.02,
+        "HMMT-2025": 159.34,
+        "SuperGPQA-Hard": 147.75,
+        "BFCL-Hard": 157.02,
+        "CodeContests": 136.38
+      }
+    }
+  },
+  "muse_think_suppress_12case": {
+    "n_cases": 12,
+    "base_correct": 11,
+    "supp_correct": 12,
+    "base_think_tokens_total": 3783,
+    "supp_think_tokens_total": 2272,
+    "think_reduction_pct": 39.94,
+    "base_total_tokens": 5046,
+    "supp_total_tokens": 3801,
+    "total_tokens_reduction_pct": 24.67,
+    "avg_base_tok_s": 130.66,
+    "avg_supp_tok_s": 146.32,
+    "reason_counts": {
+      "meta_chatter_exit": 9,
+      "reverify_loop_exit": 2,
+      "natural": 1
+    }
+  },
+  "muse_global_review_5case": {
+    "ok": true,
+    "cases": [
+      {
+        "case": "easy_python",
+        "decode_tok_s": 180.99,
+        "think_tokens": 116,
+        "avg_token_entropy": 0.3967,
+        "avg_token_margin": 6.895,
+        "review_ran": false,
+        "review_kind": "",
+        "content_len": 433
+      },
+      {
+        "case": "easy_math",
+        "decode_tok_s": 191.69,
+        "think_tokens": 77,
+        "avg_token_entropy": 0.2796,
+        "avg_token_margin": 7.275,
+        "review_ran": false,
+        "review_kind": "",
+        "content_len": 272
+      },
+      {
+        "case": "trunc_in_think_recovery",
+        "decode_tok_s": 182.37,
+        "think_tokens": 429,
+        "avg_token_entropy": 0.4728,
+        "avg_token_margin": 5.171,
+        "review_ran": true,
+        "review_kind": "hard_branch_judge",
+        "content_len": 515
+      },
+      {
+        "case": "hard_math_mod100",
+        "decode_tok_s": 147.85,
+        "think_tokens": 230,
+        "avg_token_entropy": 0.442,
+        "avg_token_margin": 4.637,
+        "review_ran": false,
+        "review_kind": "",
+        "content_len": 10
+      },
+      {
+        "case": "override_off",
+        "decode_tok_s": 151.37,
+        "think_tokens": 240,
+        "avg_token_entropy": 0.4728,
+        "avg_token_margin": 5.171,
+        "review_ran": false,
+        "review_kind": "",
+        "content_len": 0
+      }
+    ]
+  },
+  "muse_ablation_24_headline": {
+    "base": {
+      "n": 24,
+      "correct": 18,
+      "accuracy_pct": 75.0,
+      "unclosed_think": 2,
+      "avg_think_tokens": 1040.6,
+      "avg_completion_tokens": 1142.8,
+      "avg_wall_ms": 13835.8,
+      "total_wall_s": 332.06,
+      "avg_decode_tps": 122.87,
+      "think_suppressed_count": 0,
+      "review_ran_count": 0
+    },
+    "think_suppress": {
+      "n": 24,
+      "correct": 18,
+      "accuracy_pct": 75.0,
+      "unclosed_think": 0,
+      "avg_think_tokens": 901.9,
+      "avg_completion_tokens": 1065.3,
+      "avg_wall_ms": 12849.1,
+      "total_wall_s": 308.38,
+      "avg_decode_tps": 129.28,
+      "think_suppressed_count": 15,
+      "review_ran_count": 0
+    },
+    "full_ts_review": {
+      "n": 24,
+      "correct": 18,
+      "accuracy_pct": 75.0,
+      "unclosed_think": 2,
+      "avg_think_tokens": 1300.7,
+      "avg_completion_tokens": 2184.8,
+      "avg_wall_ms": 28409.6,
+      "total_wall_s": 681.83,
+      "avg_decode_tps": 128.37,
+      "think_suppressed_count": 15,
+      "review_ran_count": 7
+    }
+  },
+  "opencoder_pelican": {
+    "Muse-Glimmer-1.5-30B-INT4": {
+      "ok": true,
+      "exit_code": 0,
+      "elapsed_s": 455.94,
+      "html": {
+        "html_file": "index.html",
+        "html_bytes": 18456,
+        "html_lines": 198,
+        "has_doctype_or_html": true,
+        "has_svg_open": true,
+        "has_svg_close": true,
+        "svg_element_count": 157,
+        "has_animation": true
+      },
+      "render": {
+        "rendered": true,
+        "renderer": "firefox-headless",
+        "render_ms": 1456.3,
+        "png_bytes": 221638,
+        "rc": 0
+      },
+      "server_telemetry_headline": {
+        "requests": 16,
+        "atem_tool_calls_parsed": 13,
+        "atem_protocol_errors": 0,
+        "max_prompt_tokens": 12774,
+        "weighted_decode_tok_s": 72.42,
+        "peak_decode_tok_s": 221.63,
+        "vram_gb": 18.89,
+        "kv_global_cap": 131072
+      }
+    },
+    "Qwen3.8-27B-FP8": {
+      "ok": true,
+      "exit_code": 0,
+      "elapsed_s": 302.58,
+      "html": {
+        "html_file": "pelican.html",
+        "html_bytes": 14234,
+        "html_lines": 301,
+        "has_doctype_or_html": true,
+        "has_svg_open": true,
+        "has_svg_close": true,
+        "svg_element_count": 134,
+        "has_animation": true
+      },
+      "render": {
+        "rendered": true,
+        "renderer": "firefox-headless",
+        "render_ms": 894.7,
+        "png_bytes": 197152,
+        "rc": 0
+      },
+      "server_telemetry_headline": null
+    },
+    "Qwen4-35B-A3B-FP8": {
+      "ok": true,
+      "exit_code": 0,
+      "elapsed_s": 441.7,
+      "html": {
+        "html_file": "pelican-riding.html",
+        "html_bytes": 21937,
+        "html_lines": 398,
+        "has_doctype_or_html": true,
+        "has_svg_open": true,
+        "has_svg_close": true,
+        "svg_element_count": 209,
+        "has_animation": true
+      },
+      "render": {
+        "rendered": true,
+        "renderer": "firefox-headless",
+        "render_ms": 1034.9,
+        "png_bytes": 286868,
+        "rc": 0
+      },
+      "server_telemetry_headline": null
+    }
+  }
+}

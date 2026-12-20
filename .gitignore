@@ -17,3 +17,9 @@ spill/
 # Python bytecode
 __pycache__/
 *.pyc
+
+# Large binary weights, training caches, and generated eval datasets
+weights/*.safetensors
+loop_ft_*_data/
+eval_data/
+eval_results/r4_tp2_tp_bench.txt

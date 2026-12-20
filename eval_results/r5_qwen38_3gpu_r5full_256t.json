@@ -1,0 +1,130 @@
+{
+  "model": "Qwen3.8-27B-FP8",
+  "endpoints": [
+    "http://127.0.0.1:9001",
+    "http://127.0.0.1:9002",
+    "http://127.0.0.1:9003"
+  ],
+  "waves": [
+    {
+      "name": "wave_c1",
+      "concurrency": 1,
+      "endpoints": 1,
+      "total_tokens": 1024,
+      "wall_s": 18.391,
+      "agg_tok_per_s": 55.68,
+      "avg_per_req_tps": 37.85,
+      "accept_ratio_pct": 51.7,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 96.4,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 92.9,
+          "peak_power_w": 301.1
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 0.0,
+          "peak_gpu_util_pct": 0.0,
+          "avg_mem_util_pct": 0.0,
+          "peak_power_w": 54.1
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 2.0,
+          "peak_gpu_util_pct": 97.0,
+          "avg_mem_util_pct": 1.8,
+          "peak_power_w": 67.8
+        }
+      }
+    },
+    {
+      "name": "wave_c3",
+      "concurrency": 3,
+      "endpoints": 3,
+      "total_tokens": 3072,
+      "wall_s": 19.324,
+      "agg_tok_per_s": 158.97,
+      "avg_per_req_tps": 38.53,
+      "accept_ratio_pct": 51.5,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 95.7,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 92.3,
+          "peak_power_w": 297.6
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 96.5,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 92.7,
+          "peak_power_w": 299.6
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 87.2,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 74.8,
+          "peak_power_w": 298.9
+        }
+      }
+    },
+    {
+      "name": "wave_c12",
+      "concurrency": 12,
+      "endpoints": 3,
+      "total_tokens": 3072,
+      "wall_s": 12.884,
+      "agg_tok_per_s": 238.44,
+      "avg_per_req_tps": 22.25,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 89.6,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 83.9,
+          "peak_power_w": 259.4
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 99.6,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 93.9,
+          "peak_power_w": 271.4
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 89.2,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 71.3,
+          "peak_power_w": 295.6
+        }
+      }
+    },
+    {
+      "name": "wave_c18",
+      "concurrency": 18,
+      "endpoints": 3,
+      "total_tokens": 4608,
+      "wall_s": 15.369,
+      "agg_tok_per_s": 299.83,
+      "avg_per_req_tps": 18.72,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 85.0,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 76.9,
+          "peak_power_w": 288.0
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 99.1,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 88.2,
+          "peak_power_w": 265.3
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 95.5,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 66.3,
+          "peak_power_w": 290.6
+        }
+      }
+    }
+  ]
+}

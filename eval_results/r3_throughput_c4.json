@@ -1,0 +1,15 @@
+{
+  "r3_final_v3_ts_c4": {
+    "label": "R3_Final_v3_GRPO_DualPathCleanKV_TS",
+    "concurrency": 4,
+    "n": 16,
+    "correct": 11,
+    "wall_s": 466.82,
+    "total_comp_tokens": 71488,
+    "total_think_tokens": 63302,
+    "agg_decode_tps": 153.14,
+    "tasks_per_min": 2.06,
+    "loop_trigger_pct": 1.92,
+    "vs_baseline_pct": 93.28
+  }
+}

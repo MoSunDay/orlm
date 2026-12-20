@@ -1,0 +1,160 @@
+{
+  "model": "Qwen3.8-27B-FP8",
+  "endpoints": [
+    "http://127.0.0.1:9001",
+    "http://127.0.0.1:9002",
+    "http://127.0.0.1:9003"
+  ],
+  "waves": [
+    {
+      "name": "wave_c1",
+      "concurrency": 1,
+      "endpoints": 1,
+      "total_tokens": 256,
+      "wall_s": 4.217,
+      "agg_tok_per_s": 60.71,
+      "avg_per_req_tps": 66.49,
+      "accept_ratio_pct": 46.3,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 90.5,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 84.1,
+          "peak_power_w": 276.6
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 0.0,
+          "peak_gpu_util_pct": 0.0,
+          "avg_mem_util_pct": 0.0,
+          "peak_power_w": 49.4
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 8.5,
+          "peak_gpu_util_pct": 94.0,
+          "avg_mem_util_pct": 7.6,
+          "peak_power_w": 59.6
+        }
+      }
+    },
+    {
+      "name": "wave_c3",
+      "concurrency": 3,
+      "endpoints": 3,
+      "total_tokens": 768,
+      "wall_s": 4.45,
+      "agg_tok_per_s": 172.59,
+      "avg_per_req_tps": 66.22,
+      "accept_ratio_pct": 48.2,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 98.6,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 93.9,
+          "peak_power_w": 279.7
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 91.3,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 85.3,
+          "peak_power_w": 297.2
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 82.9,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 59.8,
+          "peak_power_w": 284.7
+        }
+      }
+    },
+    {
+      "name": "wave_c6",
+      "concurrency": 6,
+      "endpoints": 3,
+      "total_tokens": 1536,
+      "wall_s": 10.101,
+      "agg_tok_per_s": 152.06,
+      "avg_per_req_tps": 28.32,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 96.3,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 95.7,
+          "peak_power_w": 232.7
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 99.4,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 98.6,
+          "peak_power_w": 226.8
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 84.4,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 82.6,
+          "peak_power_w": 257.1
+        }
+      }
+    },
+    {
+      "name": "wave_c12",
+      "concurrency": 12,
+      "endpoints": 3,
+      "total_tokens": 3072,
+      "wall_s": 11.494,
+      "agg_tok_per_s": 267.27,
+      "avg_per_req_tps": 25.09,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 99.2,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 98.3,
+          "peak_power_w": 256.9
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 99.6,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 98.4,
+          "peak_power_w": 273.1
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 86.2,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 76.5,
+          "peak_power_w": 301.1
+        }
+      }
+    },
+    {
+      "name": "wave_c18",
+      "concurrency": 18,
+      "endpoints": 3,
+      "total_tokens": 4608,
+      "wall_s": 13.332,
+      "agg_tok_per_s": 345.63,
+      "avg_per_req_tps": 21.6,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 93.7,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 90.4,
+          "peak_power_w": 297.5
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 96.2,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 91.4,
+          "peak_power_w": 302.7
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 96.5,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 71.4,
+          "peak_power_w": 295.2
+        }
+      }
+    }
+  ]
+}

@@ -4,6 +4,7 @@ const kv_pool = @import("../kv_pool.zig");
 const qsa_pool = @import("../qsa_pool.zig");
 const recurrent_slot = @import("../recurrent_slot.zig");
 const arena = @import("arena.zig");
+const session = @import("session.zig");
 const types = @import("types.zig");
 const disk_tier = @import("disk_tier.zig");
 
@@ -61,11 +62,9 @@ pub fn evictToHostLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext
         for (mgr.stages) |st| kv_pool.freePages(st.main_kv, ctx.main_pages.items[used_pages..]);
         ctx.main_pages.shrinkRetainingCapacity(used_pages);
     }
-    if (mgr.mtp_kv) |mkv| {
-        if (ctx.mtp_pages.items.len > used_pages) {
-            kv_pool.freePages(mkv, ctx.mtp_pages.items[used_pages..]);
-            ctx.mtp_pages.shrinkRetainingCapacity(used_pages);
-        }
+    if (mgr.mtp_kv != null and ctx.mtp_pages.items.len > used_pages) {
+        types.freeMtpPagesAll(mgr, ctx.mtp_pages.items[used_pages..]);
+        ctx.mtp_pages.shrinkRetainingCapacity(used_pages);
     }
 
     const n_pages = ctx.main_pages.items.len;
@@ -73,7 +72,7 @@ pub fn evictToHostLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext
     const has_mtp = (mgr.mtp_kv != null and ctx.mtp_pages.items.len > 0 and ctx.mtp_valid and slot_idx == 0);
     const rs_bytes = types.totalRsBytes(mgr);
     const main_bytes = n_pages * types.totalMainKvPageBytes(mgr);
-    const mtp_bytes = if (mgr.mtp_kv) |mkv| (if (has_mtp) n_pages * mkv.page_bytes else 0) else 0;
+    const mtp_bytes = if (has_mtp) n_pages * types.totalMtpKvPageBytes(mgr) else 0;
     const qsa_bytes = types.totalQsaBytes(mgr, n_blocks, has_mtp);
     const total_bytes = rs_bytes + main_bytes + mtp_bytes + qsa_bytes;
 
@@ -100,11 +99,19 @@ pub fn evictToHostLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext
             dst_off += n_pages * st.main_kv.page_bytes;
         }
     }
-    if (mgr.mtp_kv) |mkv| {
-        if (has_mtp) {
+    if (has_mtp) {
+        var any_m = false;
+        for (mgr.stages) |st| {
+            if (st.mtp_kv) |mkv| {
+                try types.copyPagesD2HCoalesced(st.cuda_ctx, mkv, ctx.mtp_pages.items, host_ptr + dst_off);
+                dst_off += n_pages * mkv.page_bytes;
+                any_m = true;
+            }
+        }
+        if (!any_m) if (mgr.mtp_kv) |mkv| {
             try types.copyPagesD2HCoalesced(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, host_ptr + dst_off);
             dst_off += n_pages * mkv.page_bytes;
-        }
+        };
     }
     for (mgr.stages) |st| {
         if (st.qsa_k_comp) |qk| {
@@ -118,15 +125,24 @@ pub fn evictToHostLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext
         }
     }
     if (has_mtp) {
-        if (mgr.mtp_qsa_k_comp) |mqk| {
-            const layer_live = n_blocks * mqk.idx_head_dim * 2;
-            for (0..mqk.n_layers) |l| {
-                if (layer_live > 0) {
-                    try cuda.dmaD2HAsync(mgr.mtp_cuda_ctx, host_ptr + dst_off, qsa_pool.layerPtr(mqk, l), layer_live);
+        var any_q = false;
+        for (mgr.stages) |st| {
+            if (st.mtp_qsa_k_comp) |mqk| {
+                const layer_live = n_blocks * mqk.idx_head_dim * 2;
+                for (0..mqk.n_layers) |l| if (layer_live > 0) {
+                    try cuda.dmaD2HAsync(st.cuda_ctx, host_ptr + dst_off, qsa_pool.layerPtr(mqk, l), layer_live);
                     dst_off += layer_live;
-                }
+                };
+                any_q = true;
             }
         }
+        if (!any_q) if (mgr.mtp_qsa_k_comp) |mqk| {
+            const layer_live = n_blocks * mqk.idx_head_dim * 2;
+            for (0..mqk.n_layers) |l| if (layer_live > 0) {
+                try cuda.dmaD2HAsync(mgr.mtp_cuda_ctx, host_ptr + dst_off, qsa_pool.layerPtr(mqk, l), layer_live);
+                dst_off += layer_live;
+            };
+        };
     }
     for (mgr.stages) |st| try cuda.dmaSync(st.cuda_ctx);
 
@@ -187,16 +203,23 @@ pub fn saveRecurrentCheckpointLocked(mgr: *types.SaltContextManager, ctx: *types
 }
 
 /// Caller must hold `mgr.store.mu`.
-pub fn restoreToGpuLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContext, prompt_tokens: []const i32) !void {
+pub fn restoreToGpuLocked(
+    mgr: *types.SaltContextManager,
+    ctx: *types.SaltContext,
+    prompt_tokens: []const i32,
+    incoming_spans: []const session.CachedVisionSpan,
+) !void {
     if (ctx.location != .host_evicted) return;
     const store = mgr.store;
 
     const layout_ok = (ctx.layout_hash == 0 or ctx.layout_hash == mgr.layout_hash);
     const exact_match = layout_ok and (ctx.tokens.items.len > 0 and prompt_tokens.len > ctx.tokens.items.len and
-        std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]));
+        std.mem.eql(i32, ctx.tokens.items, prompt_tokens[0..ctx.tokens.items.len]) and
+        session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.tokens.items.len));
     const ckpt_match = layout_ok and (!exact_match and ctx.ckpt_token_len > 0 and ctx.ckpt_span.size > 0 and
         prompt_tokens.len > ctx.ckpt_token_len and ctx.tokens.items.len >= ctx.ckpt_token_len and
-        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]));
+        std.mem.eql(i32, ctx.tokens.items[0..ctx.ckpt_token_len], prompt_tokens[0..ctx.ckpt_token_len]) and
+        session.visionSpansMatchPrefix(ctx.vision_spans.items, incoming_spans, ctx.ckpt_token_len));
 
     if (!exact_match and !ckpt_match) {
         arena.free(&store.host_arena, ctx.host_span);
@@ -208,6 +231,8 @@ pub fn restoreToGpuLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContex
             ctx.ckpt_token_len = 0;
         }
         ctx.tokens.clearRetainingCapacity();
+        ctx.vision_spans.clearRetainingCapacity();
+        ctx.mrope_delta = 0;
         const slot_idx = try types.allocRsSlot(mgr);
         errdefer types.freeRsSlot(mgr, slot_idx);
         try types.resetSlotRsZero(mgr, slot_idx);
@@ -249,13 +274,23 @@ pub fn restoreToGpuLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContex
             src_off += ctx.host_num_pages * st.main_kv.page_bytes;
         }
     }
-    if (mgr.mtp_kv) |mkv| {
-        if (ctx.host_has_mtp) {
+    if (ctx.host_has_mtp) {
+        var any_m = false;
+        for (mgr.stages) |st| {
+            if (st.mtp_kv) |mkv| {
+                if (restore_mtp and ctx.mtp_pages.items.len > 0) {
+                    try types.copyPagesH2DCoalesced(st.cuda_ctx, mkv, ctx.mtp_pages.items, host_ptr + src_off);
+                }
+                src_off += ctx.host_num_pages * mkv.page_bytes;
+                any_m = true;
+            }
+        }
+        if (!any_m) if (mgr.mtp_kv) |mkv| {
             if (restore_mtp and ctx.mtp_pages.items.len > 0) {
                 try types.copyPagesH2DCoalesced(mgr.mtp_cuda_ctx, mkv, ctx.mtp_pages.items, host_ptr + src_off);
             }
             src_off += ctx.host_num_pages * mkv.page_bytes;
-        }
+        };
     }
     for (mgr.stages) |st| {
         if (st.qsa_k_comp) |qk| {
@@ -270,28 +305,39 @@ pub fn restoreToGpuLocked(mgr: *types.SaltContextManager, ctx: *types.SaltContex
         }
     }
     if (ctx.host_has_mtp) {
-        if (mgr.mtp_qsa_k_comp) |mqk| {
+        var any_q = false;
+        for (mgr.stages) |st| {
+            if (st.mtp_qsa_k_comp) |mqk| {
+                const stored_layer_bytes = ctx.host_num_qsa_blocks * mqk.idx_head_dim * 2;
+                const live_layer_bytes = n_blocks * mqk.idx_head_dim * 2;
+                for (0..mqk.n_layers) |l| {
+                    if (restore_mtp and live_layer_bytes > 0) try cuda.dmaH2DAsync(st.cuda_ctx, qsa_pool.layerPtr(mqk, l), host_ptr + src_off, live_layer_bytes);
+                    src_off += stored_layer_bytes;
+                }
+                any_q = true;
+            }
+        }
+        if (!any_q) if (mgr.mtp_qsa_k_comp) |mqk| {
             const stored_layer_bytes = ctx.host_num_qsa_blocks * mqk.idx_head_dim * 2;
             const live_layer_bytes = n_blocks * mqk.idx_head_dim * 2;
             for (0..mqk.n_layers) |l| {
-                if (restore_mtp and live_layer_bytes > 0) {
-                    try cuda.dmaH2DAsync(mgr.mtp_cuda_ctx, qsa_pool.layerPtr(mqk, l), host_ptr + src_off, live_layer_bytes);
-                }
+                if (restore_mtp and live_layer_bytes > 0) try cuda.dmaH2DAsync(mgr.mtp_cuda_ctx, qsa_pool.layerPtr(mqk, l), host_ptr + src_off, live_layer_bytes);
                 src_off += stored_layer_bytes;
             }
-        }
+        };
     }
 
     for (mgr.stages) |st| try cuda.dmaSync(st.cuda_ctx);
 
     const total_bytes = types.totalRsBytes(mgr) + n_pages * types.totalMainKvPageBytes(mgr) +
-        (if (mgr.mtp_kv) |mkv| (if (restore_mtp) n_pages * mkv.page_bytes else 0) else 0) +
+        (if (restore_mtp) n_pages * types.totalMtpKvPageBytes(mgr) else 0) +
         types.totalQsaBytes(mgr, n_blocks, restore_mtp);
     arena.free(&store.host_arena, ctx.host_span);
     ctx.host_span = .{ .offset = 0, .size = 0 };
     ctx.host_live_bytes = 0;
     if (ckpt_match) {
         ctx.tokens.shrinkRetainingCapacity(ctx.ckpt_token_len);
+        session.trimVisionSpans(&ctx.vision_spans, ctx.ckpt_token_len);
     }
     ctx.rs_slot_idx = slot_idx;
     ctx.mtp_valid = restore_mtp;

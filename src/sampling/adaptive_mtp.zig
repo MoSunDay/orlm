@@ -1,25 +1,32 @@
 const std = @import("std");
 
-/// Empirical V5 per-step latency profiles on Tesla V100 (ms for draft = 1..5).
-pub const QWEN4_V100_COSTS = [6]f64{ 16.0, 17.5, 18.8, 20.0, 21.2, 23.4 };
-pub const QWEN38_V100_COSTS = [6]f64{ 13.0, 14.5, 16.0, 17.5, 19.2, 21.0 };
+pub const MAX_DRAFT: usize = 8;
 
-/// Adaptive MTP Speculative Draft-Length Controller state.
+/// Modern V100 per-step latency priors (ms for draft = 0..8, slot 0 unused).
+/// Automatically rescaled on the first real wall-clock observation and refined online via EMA!
+pub const QWEN4_V100_COSTS = [MAX_DRAFT + 1]f64{ 10.0, 11.2, 12.0, 12.8, 13.7, 14.7, 15.8, 17.0, 18.3 };
+pub const QWEN38_V100_COSTS = [MAX_DRAFT + 1]f64{ 33.0, 34.8, 36.2, 37.6, 39.2, 41.0, 43.0, 45.2, 47.6 };
+
+/// Online Adaptive MTP Speculative Draft-Length Controller (d = 1..8).
 ///
-/// Uses a scale-invariant geometric-survival MLE with exponential decay:
-///   - On each verify step proposing `k` draft tokens with `accepted` matches:
-///     * successes = accepted
-///     * trials    = if (accepted == k) k else accepted + 1
-///   - Estimates single-token acceptance probability `p_hat = ema_succ / ema_trials`.
-///   - Evaluates exact expected throughput E[tokens(p_hat, d)] / step_cost(d) across
-///     `d in [min_draft .. max_draft]` and picks the throughput-maximizing draft length.
+/// Combines:
+///   1. Scale-invariant geometric-survival MLE with exponential decay:
+///      p_hat = ema_succ / ema_trials
+///   2. Online EMA per-depth wall-clock step cost calibration `ema_cost_ms[d]`
+///      (auto-scales prior on first observation, then updates with alpha=0.15
+///      and outlier clamping so it tracks TP=2, PP=2, single-GPU, and Global Loop).
+///   3. Exact throughput maximization with 0.8% hysteresis:
+///      d* = argmax_{d in [min_draft..max_draft]} E[tokens(p_hat, d)] / ema_cost_ms[d].
 pub const AdaptiveMtpController = struct {
     enabled: bool,
     min_draft: usize,
     max_draft: usize,
     cur_draft: usize,
-    step_costs_ms: [6]f64, // indexed by draft length 1..5 (slot 0 unused)
-    decay: f64 = 0.70,
+    ema_cost_ms: [MAX_DRAFT + 1]f64, // indexed by draft length 1..8 (slot 0 unused)
+    cost_samples: [MAX_DRAFT + 1]u32 = .{0} ** (MAX_DRAFT + 1),
+    calibrated: bool = false,
+    cost_alpha: f64 = 0.15,
+    decay: f64 = 0.72,
     ema_succ: f64,
     ema_trials: f64,
     steps_sum_draft: usize = 0,
@@ -27,14 +34,16 @@ pub const AdaptiveMtpController = struct {
 };
 
 pub fn init(enabled: bool, max_draft: usize, is_qwen4: bool) AdaptiveMtpController {
-    const clamped_max = @max(@as(usize, 1), @min(@as(usize, 5), max_draft));
+    const clamped_max = @max(@as(usize, 1), @min(MAX_DRAFT, max_draft));
     const min_d: usize = if (clamped_max >= 3) 2 else clamped_max;
+    const is_on = enabled and (clamped_max > min_d);
+    const start_d: usize = if (is_on) @min(clamped_max, @as(usize, 5)) else clamped_max;
     return .{
-        .enabled = enabled and (clamped_max > min_d),
+        .enabled = is_on,
         .min_draft = min_d,
         .max_draft = clamped_max,
-        .cur_draft = clamped_max,
-        .step_costs_ms = if (is_qwen4) QWEN4_V100_COSTS else QWEN38_V100_COSTS,
+        .cur_draft = start_d,
+        .ema_cost_ms = if (is_qwen4) QWEN4_V100_COSTS else QWEN38_V100_COSTS,
         .ema_succ = 2.6,
         .ema_trials = 3.0,
     };
@@ -50,20 +59,63 @@ pub fn estimatedP(ctrl: *const AdaptiveMtpController) f64 {
     return @max(0.0, @min(0.995, ctrl.ema_succ / ctrl.ema_trials));
 }
 
-pub fn expectedThroughput(ctrl: *const AdaptiveMtpController, p: f64, d: usize) f64 {
+pub fn expectedTokens(p: f64, d: usize) f64 {
     var exp_toks: f64 = 1.0;
     var pk: f64 = p;
     for (0..d) |_| {
         exp_toks += pk;
         pk *= p;
     }
-    return exp_toks / ctrl.step_costs_ms[d];
+    return exp_toks;
 }
 
-pub fn observe(ctrl: *AdaptiveMtpController, drafted: usize, accepted: usize) void {
+pub fn expectedThroughput(ctrl: *const AdaptiveMtpController, p: f64, d: usize) f64 {
+    return expectedTokens(p, d) / ctrl.ema_cost_ms[d];
+}
+
+pub fn observedStepCost(ctrl: *const AdaptiveMtpController, d: usize) f64 {
+    return ctrl.ema_cost_ms[@min(d, MAX_DRAFT)];
+}
+
+pub fn updateStepCost(ctrl: *AdaptiveMtpController, drafted: usize, step_ms: f64) void {
+    if (drafted == 0 or drafted > MAX_DRAFT) return;
+    if (!std.math.isFinite(step_ms) or step_ms <= 0.1) return;
+
+    if (!ctrl.calibrated) {
+        const raw_scale = step_ms / @max(ctrl.ema_cost_ms[drafted], 0.1);
+        const scale = @max(0.20, @min(5.0, raw_scale));
+        for (1..MAX_DRAFT + 1) |k| {
+            ctrl.ema_cost_ms[k] *= scale;
+        }
+        ctrl.calibrated = true;
+        ctrl.cost_samples[drafted] = 1;
+        return;
+    }
+
+    const cur = ctrl.ema_cost_ms[drafted];
+    const clamped = @max(cur * 0.40, @min(cur * 2.50, step_ms));
+    const eff_alpha: f64 = if (ctrl.cost_samples[drafted] == 0) 0.65 else ctrl.cost_alpha;
+    ctrl.ema_cost_ms[drafted] = (1.0 - eff_alpha) * cur + eff_alpha * clamped;
+    ctrl.cost_samples[drafted] += 1;
+
+    // Gently enforce monotonicity on unmeasured neighbors without overriding observed slots
+    var k: usize = drafted + 1;
+    while (k <= MAX_DRAFT) : (k += 1) {
+        const floor_v = ctrl.ema_cost_ms[k - 1] * 1.005;
+        if (ctrl.cost_samples[k] == 0 and ctrl.ema_cost_ms[k] < floor_v) ctrl.ema_cost_ms[k] = floor_v;
+    }
+    var j: usize = drafted;
+    while (j > 1) : (j -= 1) {
+        const ceil_v = ctrl.ema_cost_ms[j] / 1.005;
+        if (ctrl.cost_samples[j - 1] == 0 and ctrl.ema_cost_ms[j - 1] > ceil_v) ctrl.ema_cost_ms[j - 1] = ceil_v;
+    }
+}
+
+pub fn observeWithLatency(ctrl: *AdaptiveMtpController, drafted: usize, accepted: usize, step_ms: f64) void {
     if (drafted == 0) return;
     ctrl.steps_sum_draft += drafted;
     ctrl.steps_count += 1;
+    if (step_ms > 0.0) updateStepCost(ctrl, drafted, step_ms);
     if (!ctrl.enabled) return;
 
     const succ: f64 = @floatFromInt(accepted);
@@ -74,7 +126,7 @@ pub fn observe(ctrl: *AdaptiveMtpController, drafted: usize, accepted: usize) vo
     const p = estimatedP(ctrl);
     var best_d: usize = ctrl.cur_draft;
     var best_score: f64 = expectedThroughput(ctrl, p, ctrl.cur_draft);
-    const cur_thresh = best_score * 1.005;
+    const cur_thresh = best_score * 1.008;
 
     var d: usize = ctrl.min_draft;
     while (d <= ctrl.max_draft) : (d += 1) {
@@ -86,6 +138,10 @@ pub fn observe(ctrl: *AdaptiveMtpController, drafted: usize, accepted: usize) vo
         }
     }
     ctrl.cur_draft = best_d;
+}
+
+pub fn observe(ctrl: *AdaptiveMtpController, drafted: usize, accepted: usize) void {
+    observeWithLatency(ctrl, drafted, accepted, 0.0);
 }
 
 pub fn avgDraftLen(ctrl: *const AdaptiveMtpController) f64 {

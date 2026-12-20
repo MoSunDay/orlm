@@ -1,0 +1,100 @@
+{
+  "model": "Qwen3.8-27B-FP8",
+  "endpoints": [
+    "http://127.0.0.1:9001",
+    "http://127.0.0.1:9002",
+    "http://127.0.0.1:9003"
+  ],
+  "waves": [
+    {
+      "name": "wave_c1",
+      "concurrency": 1,
+      "endpoints": 1,
+      "total_tokens": 1024,
+      "wall_s": 16.682,
+      "agg_tok_per_s": 61.38,
+      "avg_per_req_tps": 64.03,
+      "accept_ratio_pct": 46.1,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 97.5,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 90.4,
+          "peak_power_w": 294.0
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 0.0,
+          "peak_gpu_util_pct": 0.0,
+          "avg_mem_util_pct": 0.0,
+          "peak_power_w": 54.1
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 22.9,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 14.4,
+          "peak_power_w": 301.4
+        }
+      }
+    },
+    {
+      "name": "wave_c3",
+      "concurrency": 3,
+      "endpoints": 3,
+      "total_tokens": 2560,
+      "wall_s": 18.061,
+      "agg_tok_per_s": 141.74,
+      "avg_per_req_tps": 68.35,
+      "accept_ratio_pct": 50.3,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 91.3,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 84.8,
+          "peak_power_w": 293.8
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 97.7,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 85.6,
+          "peak_power_w": 303.8
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 35.9,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 32.0,
+          "peak_power_w": 297.2
+        }
+      }
+    },
+    {
+      "name": "wave_c12",
+      "concurrency": 12,
+      "endpoints": 3,
+      "total_tokens": 5499,
+      "wall_s": 24.115,
+      "agg_tok_per_s": 228.04,
+      "avg_per_req_tps": 23.18,
+      "accept_ratio_pct": 0.0,
+      "gpu_util": {
+        "gpu0": {
+          "avg_gpu_util_pct": 96.4,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 93.5,
+          "peak_power_w": 270.8
+        },
+        "gpu1": {
+          "avg_gpu_util_pct": 99.4,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 97.2,
+          "peak_power_w": 277.1
+        },
+        "gpu2": {
+          "avg_gpu_util_pct": 77.9,
+          "peak_gpu_util_pct": 100.0,
+          "avg_mem_util_pct": 68.9,
+          "peak_power_w": 299.0
+        }
+      }
+    }
+  ]
+}

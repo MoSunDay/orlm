@@ -144,15 +144,16 @@ __global__ void k_qk_norm_rope_fp8_kv_write_batched(
     uint8_t* __restrict__ kv_pool,
     int layer_idx, int n_layers,
     const int32_t* __restrict__ page_tables_base, int pt_stride,
-    orlm_batch_meta_t meta,
+    orlm_batch_meta_t meta, const orlm_batch_meta_t* __restrict__ meta_dev,
     int n_head, int n_kv_head, int head_dim, int n_rot,
     float freq_base, float eps)
 {
     const int m = blockIdx.y;
     const int bid = blockIdx.x;
     const int d = threadIdx.x;
-    const int pos = meta.pos[m];
-    const int32_t* page_table = page_tables_base + (size_t)meta.slot[m] * pt_stride;
+    const int pos = meta_dev ? meta_dev->pos[m] : meta.pos[m];
+    const int slot_id = meta_dev ? meta_dev->slot[m] : meta.slot[m];
+    const int32_t* page_table = page_tables_base + (size_t)slot_id * pt_stride;
 
     __shared__ float s_buf[256];
     __shared__ float s_red[8];
@@ -282,6 +283,25 @@ int orlm_qk_norm_rope_fp8_kv_write(
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 
+int orlm_q_norm_rope_only(
+    orlm_cuda_ctx_t* ctx,
+    const float* qg_in,
+    const float* q_norm_w,
+    float* q_out, float* gate_out,
+    int M, int pos_start, const int32_t* pos_dev,
+    int n_head, int head_dim, int n_rot,
+    float freq_base, float eps)
+{
+    // Only launch bid < n_head -> computes gate_out & Q-norm+RoPE with ZERO KV writes!
+    dim3 grid(n_head, M);
+    dim3 block(head_dim);
+    k_qk_norm_rope_fp8_kv_write<<<grid, block, 0, ctx->compute_stream>>>(
+        qg_in, nullptr, nullptr, q_norm_w, nullptr, q_out, gate_out,
+        nullptr, 0, 0, nullptr,
+        pos_start, pos_dev, n_head, 0, head_dim, n_rot, freq_base, eps);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
 
 int orlm_qk_norm_rope_fp8_kv_write_batched(
     orlm_cuda_ctx_t* ctx,
@@ -299,7 +319,28 @@ int orlm_qk_norm_rope_fp8_kv_write_batched(
     k_qk_norm_rope_fp8_kv_write_batched<<<grid, block, 0, ctx->compute_stream>>>(
         qg_in, k_in, v_in, q_norm_w, k_norm_w, q_out, gate_out,
         kv_pool, layer_idx, n_layers, page_tables_base, pt_stride,
-        meta, n_head, n_kv_head, head_dim, n_rot, freq_base, eps);
+        meta, nullptr, n_head, n_kv_head, head_dim, n_rot, freq_base, eps);
+    return cudaGetLastError() == cudaSuccess ? 0 : -1;
+}
+
+int orlm_qk_norm_rope_fp8_kv_write_batched_dev(
+    orlm_cuda_ctx_t* ctx,
+    const float* qg_in, const float* k_in, const float* v_in,
+    const float* q_norm_w, const float* k_norm_w,
+    float* q_out, float* gate_out,
+    uint8_t* kv_pool, int layer_idx, int n_layers,
+    const int32_t* page_tables_base, int pt_stride,
+    int B, const orlm_batch_meta_t* meta_dev,
+    int n_head, int n_kv_head, int head_dim, int n_rot,
+    float freq_base, float eps)
+{
+    orlm_batch_meta_t dummy = {};
+    dim3 grid(n_head + n_kv_head, B);
+    dim3 block(head_dim);
+    k_qk_norm_rope_fp8_kv_write_batched<<<grid, block, 0, ctx->compute_stream>>>(
+        qg_in, k_in, v_in, q_norm_w, k_norm_w, q_out, gate_out,
+        kv_pool, layer_idx, n_layers, page_tables_base, pt_stride,
+        dummy, meta_dev, n_head, n_kv_head, head_dim, n_rot, freq_base, eps);
     return cudaGetLastError() == cudaSuccess ? 0 : -1;
 }
 

@@ -9,10 +9,8 @@ const types = @import("types.zig");
 const ops = @import("ops.zig");
 const trunk = @import("trunk.zig");
 const mtp = @import("mtp.zig");
-
-fn usToMsPerStep(us: i64, d: f64) f64 {
-    return @as(f64, @floatFromInt(us)) / (1000.0 * d);
-}
+const tp_mtp = @import("tp_mtp.zig");
+const profile_json = @import("profile_json.zig");
 
 pub fn generate(
     self: *types.Engine,
@@ -60,8 +58,6 @@ pub fn generate(
     try ops.uploadPageTable(self, ctx);
 
     const last_slot = &last_st.rs_slot;
-    const hc_dim: usize = gguf.hcDim(self.cfg);
-    const row_bytes = hc_dim * @sizeOf(f32);
     var smpl = sampler.init(sp.seed);
 
     // Find last <|im_end|> (248046) boundary near end of prompt for Hybrid multi-turn checkpointing!
@@ -135,10 +131,7 @@ pub fn generate(
                 }
             } else {
                 // Pairs (e(T[pos_start..pos_start+chunk_len]), [H[pos_start-1], H[pos_start..pos_start+chunk_len-1]]) at pos_start-1 .. pos_start+chunk_len-2!
-                try cuda.d2d(last_st.cuda_ctx, @ptrCast(last_st.d_mtp_h), @ptrCast(recurrent_slot.hNextnPtr(last_slot)), row_bytes);
-                if (chunk_len > 1) {
-                    try cuda.d2d(last_st.cuda_ctx, @ptrCast(last_st.d_mtp_h + hc_dim), @ptrCast(last_st.d_h_nextn_batch), (chunk_len - 1) * row_bytes);
-                }
+                try ops.prepMtpPrefillHAll(self, chunk_len);
                 try mtp.forwardMtp(
                     self,
                     chunk_toks,
@@ -154,7 +147,7 @@ pub fn generate(
                     true,
                 );
             }
-            try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch + (chunk_len - 1) * hc_dim), row_bytes);
+            try ops.saveHNextnAll(self, chunk_len - 1);
         }
 
         off += chunk_len;
@@ -182,24 +175,7 @@ pub fn generate(
     // Decode Loop (Canonical SGLang/Qwen4 MTP Speculative Decoding!)
     // =====================================================================
     // Reset profile counters for decode loop
-    self.prof_steps = 0;
-    self.prof_us_embed = 0;
-    self.prof_us_ple_cpu = 0;
-    self.prof_us_ple_gpu = 0;
-    self.prof_us_hc = 0;
-    self.prof_us_gdn_proj = 0;
-    self.prof_us_gdn_core = 0;
-    self.prof_us_attn_proj = 0;
-    self.prof_us_attn_core = 0;
-    self.prof_us_moe_router = 0;
-    self.prof_us_moe_fp8 = 0;
-    self.prof_us_moe_shared = 0;
-    self.prof_us_p2p = 0;
-    self.prof_us_lm_head = 0;
-    self.prof_us_mtp_draft = 0;
-    self.prof_us_mtp_extend = 0;
-    self.prof_us_commit = 0;
-    self.prof_us_argmax = 0;
+    profile_json.resetCounters(self);
 
     const t_dec0 = std.time.microTimestamp();
     var cur_pos: usize = prompt_tokens.len;
@@ -212,6 +188,7 @@ pub fn generate(
     // AND prefetched_draft0 / last_st.d_mtp_h_draft hold draft token 0 & MTP hidden state!
     var have_prefetched_draft0: bool = false;
     var prefetched_draft0: i32 = 0;
+    var last_mtp_step_us: i64 = 0;
     const mtp_qsa_idx: usize = last_st.qsa_count;
     var mtp_ctrl = adaptive_mtp.init(self.adaptive_mtp_enabled, self.mtp_draft_n, self.cfg.is_qwen4);
 
@@ -227,10 +204,16 @@ pub fn generate(
         }
 
         if (do_mtp and rem >= 2) {
+            const t_step0 = std.time.microTimestamp();
             const n_draft: usize = adaptive_mtp.nextDraft(&mtp_ctrl, rem - 1);
             var verify_toks: [types.MAX_VERIFY_M]i32 = undefined;
             verify_toks[0] = cur_tok;
             const use_gpu_draft = (self.mtp_token_embd != null);
+            const defer_draft_d2h = use_gpu_draft and
+                (self.stages.len == 1 or self.parallel_mode == .tp) and
+                (self.token_embd != null) and
+                !(self.cfg.is_qwen4 and self.stages[0].has_ple) and
+                !self.prof_enabled;
             const dummy_one = [_]i32{0};
 
             // Draft step d = 0 (at canonical pos = cur_pos - 1, permanent because cur_tok is committed!)
@@ -250,11 +233,11 @@ pub fn generate(
                     last_st.d_mtp_h_draft,
                     true,
                     true,
-                    if (use_gpu_draft) last_st.d_mtp_draft_ids else null,
+                    if (use_gpu_draft) last_st.d_mtp_draft_ids else last_st.d_argmax_out,
                     true,
                 );
                 if (!use_gpu_draft) {
-                    verify_toks[1] = try ops.argmaxLastStage(self, 0);
+                    verify_toks[1] = try ops.readArgmaxDev(last_st);
                 }
             }
 
@@ -264,14 +247,17 @@ pub fn generate(
                 const can_mtp_draft_graph = self.use_cuda_graph and
                     !self.prof_enabled and
                     use_gpu_draft and
+                    (self.parallel_mode != .tp or (self.tp_ctx != null and self.tp_ctx.?.mode != cuda.c.ORLM_TP_EVENT_BOUNCE)) and
                     (cur_pos + n_draft <= types.MAX_GRAPH_POS);
-                if (can_mtp_draft_graph) {
+                if (can_mtp_draft_graph and self.parallel_mode == .tp) {
+                    const mtp_tier = types.attnTier(self.cfg, cur_pos + n_draft - 1);
+                    try tp_mtp.launchMtpDraftGraphTp(self, cur_pos, n_draft, mtp_tier);
+                } else if (can_mtp_draft_graph) {
                     cuda.bindThread(last_st.cuda_ctx);
                     last_st.h_step_params[2] = @intCast(cur_pos - 1);
                     try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_step_params + 2), @ptrCast(last_st.h_step_params + 2), @sizeOf(i32));
-                    const mtp_is_sparse = gguf.hasQsa(self.cfg) and
-                        ((cur_pos + n_draft - 1) / self.cfg.indexer_compress_ratio > self.cfg.indexer_budget / self.cfg.indexer_compress_ratio);
-                    const gslot = &last_st.mtp_draft_graphs[n_draft][@intFromBool(mtp_is_sparse)];
+                    const mtp_tier = types.attnTier(self.cfg, cur_pos + n_draft - 1);
+                    const gslot = &last_st.mtp_draft_graphs[n_draft][mtp_tier];
                     if (gslot.* == null) {
                         const g = try cuda.graphBegin(last_st.cuda_ctx);
                         var ended = false;
@@ -288,14 +274,14 @@ pub fn generate(
                             );
                         }
                         for (1..n_draft) |d| {
-                            try mtp.forwardMtp(
+                            try mtp.forwardMtpTier(
                                 self,
                                 &dummy_one,
                                 last_st.d_mtp_draft_ids + (d - 1),
                                 last_st.d_mtp_h_draft,
                                 d,
                                 last_st.d_step_params + 2,
-                                mtp_is_sparse,
+                                mtp_tier,
                                 last_st.d_mtp_h_draft,
                                 true,
                                 true,
@@ -318,12 +304,11 @@ pub fn generate(
                     try cuda.graphLaunch(last_st.cuda_ctx, gslot.*.?);
                 } else {
                     if (gguf.hasQsa(self.cfg)) {
-                        try cuda.d2d(
-                            last_st.cuda_ctx,
-                            @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)),
-                            @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)),
-                            last_slot.qsa_ring_layer_bytes,
-                        );
+                        for (self.stages) |*st| {
+                            if (!st.has_mtp) continue;
+                            cuda.bindThread(st.cuda_ctx);
+                            try cuda.d2d(st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingBakPtr(&st.rs_slot, st.qsa_count)), @ptrCast(recurrent_slot.qsaRingPtr(&st.rs_slot, st.qsa_count)), st.rs_slot.qsa_ring_layer_bytes);
+                        }
                     }
                     for (1..n_draft) |d| {
                         if (use_gpu_draft) {
@@ -354,33 +339,36 @@ pub fn generate(
                                 last_st.d_mtp_h_draft,
                                 true,
                                 true,
-                                null,
+                                last_st.d_argmax_out,
                                 true,
                             );
-                            verify_toks[1 + d] = try ops.argmaxLastStage(self, 0);
+                            verify_toks[1 + d] = try ops.readArgmaxDev(last_st);
                         }
                     }
                     if (gguf.hasQsa(self.cfg)) {
-                        try cuda.d2d(
-                            last_st.cuda_ctx,
-                            @ptrCast(recurrent_slot.qsaRingPtr(last_slot, mtp_qsa_idx)),
-                            @ptrCast(recurrent_slot.qsaRingBakPtr(last_slot, mtp_qsa_idx)),
-                            last_slot.qsa_ring_layer_bytes,
-                        );
+                        for (self.stages) |*st| {
+                            if (!st.has_mtp) continue;
+                            cuda.bindThread(st.cuda_ctx);
+                            try cuda.d2d(st.cuda_ctx, @ptrCast(recurrent_slot.qsaRingPtr(&st.rs_slot, st.qsa_count)), @ptrCast(recurrent_slot.qsaRingBakPtr(&st.rs_slot, st.qsa_count)), st.rs_slot.qsa_ring_layer_bytes);
+                        }
                     }
                 }
             }
-            if (use_gpu_draft) {
-                cuda.bindThread(last_st.cuda_ctx);
-                try cuda.d2h(last_st.cuda_ctx, @ptrCast(&verify_toks[1]), @ptrCast(last_st.d_mtp_draft_ids), n_draft * @sizeOf(i32));
-            }
             ops.profMark(self, last_st, &self.prof_us_mtp_draft, &tp_md);
+            if (use_gpu_draft and !defer_draft_d2h) {
+                cuda.bindThread(last_st.cuda_ctx);
+                const p_draft: [*]i32 = @ptrCast(@alignCast(last_st.h_verify_pinned + types.VERIFY_DRAFT_OFF));
+                const t_d0: i64 = if (self.prof_enabled) std.time.microTimestamp() else 0;
+                try cuda.d2h(last_st.cuda_ctx, @ptrCast(p_draft), @ptrCast(last_st.d_mtp_draft_ids), n_draft * @sizeOf(i32));
+                if (self.prof_enabled) self.prof_us_d2h_sync += std.time.microTimestamp() - t_d0;
+                for (0..n_draft) |k| verify_toks[1 + k] = p_draft[k];
+            }
             self.prof_steps += 1;
             stats.draft_total += n_draft;
 
             // Target Trunk Verify (M = 1 + n_draft tokens at cur_pos .. cur_pos + n_draft)
             const m_ver = 1 + n_draft;
-            try trunk.forwardTrunk(self, ctx, verify_toks[0..m_ver], cur_pos, m_ver, true, pending_replay_n, 1, gdn_pend_phase);
+            try trunk.forwardTrunkMtp(self, ctx, verify_toks[0..m_ver], cur_pos, m_ver, true, pending_replay_n, 1, gdn_pend_phase, is_greedy, -1, defer_draft_d2h);
             // Step 1 read from gdn_pend_phase; Step 2 wrote new pending tokens into (1 - gdn_pend_phase)!
             gdn_pend_phase ^= 1;
 
@@ -389,18 +377,37 @@ pub fn generate(
 
             if (is_greedy) {
                 cuda.bindThread(last_st.cuda_ctx);
-                try cuda.check(cuda.c.orlm_argmax_f32(last_st.cuda_ctx, last_st.d_logits, last_st.d_argmax_out, @intCast(m_ver), @intCast(self.cfg.vocab_size)));
-                var target_preds: [types.MAX_VERIFY_M]i32 = undefined;
-                try cuda.d2h(last_st.cuda_ctx, @ptrCast(&target_preds), @ptrCast(last_st.d_argmax_out), m_ver * @sizeOf(i32));
-                while (n_acc_draft < n_draft) : (n_acc_draft += 1) {
-                    if (target_preds[n_acc_draft] != verify_toks[1 + n_acc_draft]) break;
+                if (!self.last_trunk_fused) {
+                    var tp_am: i64 = if (self.prof_enabled) std.time.microTimestamp() else 0;
+                    try cuda.check(cuda.c.orlm_argmax_f32(last_st.cuda_ctx, last_st.d_logits, last_st.d_argmax_out, @intCast(m_ver), @intCast(self.cfg.vocab_size)));
+                    ops.profMark(self, last_st, &self.prof_us_argmax, &tp_am);
                 }
-                bonus_tok = target_preds[n_acc_draft];
+                const copy_bytes: usize = if (defer_draft_d2h)
+                    (types.VERIFY_DRAFT_OFF + n_draft * @sizeOf(i32))
+                else
+                    (m_ver * @sizeOf(i32));
+                const t_d0: i64 = if (self.prof_enabled) std.time.microTimestamp() else 0;
+                try cuda.d2h(last_st.cuda_ctx, @ptrCast(last_st.h_verify_pinned), @ptrCast(last_st.d_argmax_out), copy_bytes);
+                if (self.prof_enabled) self.prof_us_d2h_sync += std.time.microTimestamp() - t_d0;
+                const p_preds: [*]const i32 = @ptrCast(@alignCast(last_st.h_verify_pinned));
+                if (defer_draft_d2h) {
+                    const p_draft: [*]const i32 = @ptrCast(@alignCast(last_st.h_verify_pinned + types.VERIFY_DRAFT_OFF));
+                    for (0..n_draft) |k| verify_toks[1 + k] = p_draft[k];
+                }
+                while (n_acc_draft < n_draft) : (n_acc_draft += 1) {
+                    if (p_preds[n_acc_draft] != verify_toks[1 + n_acc_draft]) break;
+                }
+                bonus_tok = p_preds[n_acc_draft];
             } else {
-                const vocab = self.cfg.vocab_size;
+                if (defer_draft_d2h) {
+                    cuda.bindThread(last_st.cuda_ctx);
+                    const p_draft: [*]i32 = @ptrCast(@alignCast(last_st.h_verify_pinned + types.VERIFY_DRAFT_OFF));
+                    try cuda.d2h(last_st.cuda_ctx, @ptrCast(p_draft), @ptrCast(last_st.d_mtp_draft_ids), n_draft * @sizeOf(i32));
+                    for (0..n_draft) |k| verify_toks[1 + k] = p_draft[k];
+                }
                 var rejected = false;
                 for (0..n_draft) |k| {
-                    try cuda.d2h(last_st.cuda_ctx, @ptrCast(self.h_logits.ptr), @ptrCast(last_st.d_logits + k * vocab), vocab * @sizeOf(f32));
+                    try ops.readLogitsRow(self, k, self.h_logits);
                     const res = try sampler.verifyDraftOrResample(&smpl, self.allocator, self.h_logits, verify_toks[1 + k], sp);
                     if (res.accepted) {
                         n_acc_draft += 1;
@@ -414,25 +421,25 @@ pub fn generate(
                     bonus_tok = try ops.sampleFromDevLogits(self, &smpl, sp, n_draft);
                 }
             }
+            const t_ver_done = std.time.microTimestamp();
+            const step_us: i64 = if (last_mtp_step_us > 0) (t_ver_done - last_mtp_step_us) else (t_ver_done - t_step0);
+            last_mtp_step_us = t_ver_done;
+            const step_ms: f64 = @as(f64, @floatFromInt(@max(step_us, 0))) / 1000.0;
             stats.draft_accepted += n_acc_draft;
-            adaptive_mtp.observe(&mtp_ctrl, n_draft, n_acc_draft);
+            adaptive_mtp.observeWithLatency(&mtp_ctrl, n_draft, n_acc_draft, step_ms);
 
-            // Emit accepted drafts & bonus token FIRST to find exact stop cutoff
-            // so we never commit tokens past a stop token into trunk/MTP caches!
+            // Pre-compute natural stop cutoff in ~50 ns so GPU commit + mtp_extend starts
+            // BEFORE host out_tokens.append & on_token_fn callbacks!
             var stopped = false;
             var commit_acc: usize = 0;
+            var emit_n: usize = 0;
+            var emit_bonus = false;
+            var gen_after = stats.generated_tokens;
             for (0..n_acc_draft) |a| {
                 const t_id = verify_toks[1 + a];
-                try out_tokens.append(t_id);
-                stats.generated_tokens += 1;
-                if (on_token_fn) |cb| {
-                    if (!cb(on_token_ctx, t_id)) {
-                        stopped = true;
-                        commit_acc = a;
-                        break;
-                    }
-                }
-                if (types.isStopToken(t_id, stop_ids) or stats.generated_tokens >= eff_max_tokens) {
+                gen_after += 1;
+                emit_n = a + 1;
+                if (types.isStopToken(t_id, stop_ids) or gen_after >= eff_max_tokens) {
                     stopped = true;
                     commit_acc = a;
                     break;
@@ -441,12 +448,9 @@ pub fn generate(
             }
             if (!stopped) {
                 commit_acc = n_acc_draft;
-                try out_tokens.append(bonus_tok);
-                stats.generated_tokens += 1;
-                if (on_token_fn) |cb| {
-                    if (!cb(on_token_ctx, bonus_tok)) stopped = true;
-                }
-                if (types.isStopToken(bonus_tok, stop_ids) or stats.generated_tokens >= eff_max_tokens) {
+                emit_bonus = true;
+                gen_after += 1;
+                if (types.isStopToken(bonus_tok, stop_ids) or gen_after >= eff_max_tokens) {
                     stopped = true;
                 }
             }
@@ -457,15 +461,14 @@ pub fn generate(
             var tp_cm: i64 = if (self.prof_enabled) std.time.microTimestamp() else 0;
             try mtp.commitSpeculativeStatesAll(self, cur_pos, @intCast(n_committed));
             pending_replay_n = @intCast(n_committed);
-            try ctx.tokens.appendSlice(verify_toks[0..n_committed]);
 
             // Save H[cur_pos + commit_acc] into recurrent_slot.hNextnPtr(last_slot)
-            try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch + commit_acc * hc_dim), row_bytes);
+            try ops.saveHNextnAll(self, commit_acc);
             ops.profMark(self, last_st, &self.prof_us_commit, &tp_cm);
 
             // Fused MTP Draft-Extend:
             // If continuing with MTP next step, fuse catchup [cur_pos .. cur_pos+commit_acc-1] + next d=0 [cur_pos+commit_acc] in ONE batched pass!
-            const next_rem = eff_max_tokens - stats.generated_tokens;
+            const next_rem = eff_max_tokens - gen_after;
             if (!stopped and next_rem >= 2) {
                 var ext_toks: [types.MAX_VERIFY_M]i32 = undefined;
                 for (0..commit_acc) |a| ext_toks[a] = verify_toks[1 + a];
@@ -473,16 +476,19 @@ pub fn generate(
                 const can_mtp_ext_graph = self.use_cuda_graph and
                     !self.prof_enabled and
                     use_gpu_draft and
+                    (self.parallel_mode != .tp or (self.tp_ctx != null and self.tp_ctx.?.mode != cuda.c.ORLM_TP_EVENT_BOUNCE)) and
                     (cur_pos + n_committed <= types.MAX_GRAPH_POS);
-                if (can_mtp_ext_graph) {
+                if (can_mtp_ext_graph and self.parallel_mode == .tp) {
+                    const ext_tier = types.attnTier(self.cfg, cur_pos + n_committed);
+                    try tp_mtp.launchMtpExtendGraphTp(self, ext_toks[0..n_committed], cur_pos, ext_tier);
+                } else if (can_mtp_ext_graph) {
                     cuda.bindThread(last_st.cuda_ctx);
                     for (0..n_committed) |k| last_st.h_step_params[4 + k] = ext_toks[k];
                     try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_tok_ids), @ptrCast(last_st.h_step_params + 4), n_committed * @sizeOf(i32));
                     last_st.h_step_params[3] = @intCast(cur_pos);
                     try cuda.h2d(last_st.cuda_ctx, @ptrCast(last_st.d_step_params + 3), @ptrCast(last_st.h_step_params + 3), @sizeOf(i32));
-                    const ext_is_sparse = gguf.hasQsa(self.cfg) and
-                        ((cur_pos + n_committed) / self.cfg.indexer_compress_ratio > self.cfg.indexer_budget / self.cfg.indexer_compress_ratio);
-                    const gslot = &last_st.mtp_extend_graphs[n_committed][@intFromBool(ext_is_sparse)];
+                    const ext_tier = types.attnTier(self.cfg, cur_pos + n_committed);
+                    const gslot = &last_st.mtp_extend_graphs[n_committed][ext_tier];
                     if (gslot.* == null) {
                         const g = try cuda.graphBegin(last_st.cuda_ctx);
                         var ended = false;
@@ -490,14 +496,14 @@ pub fn generate(
                             if (!ended) cuda.graphEnd(last_st.cuda_ctx, g) catch {};
                             cuda.graphDestroy(g);
                         }
-                        try mtp.forwardMtp(
+                        try mtp.forwardMtpTier(
                             self,
                             ext_toks[0..n_committed],
                             last_st.d_tok_ids,
                             last_st.d_h_nextn_batch,
                             0,
                             last_st.d_step_params + 3,
-                            ext_is_sparse,
+                            ext_tier,
                             last_st.d_mtp_h_draft,
                             true,
                             true,
@@ -521,11 +527,11 @@ pub fn generate(
                         last_st.d_mtp_h_draft,
                         true,
                         true,
-                        if (use_gpu_draft) last_st.d_mtp_draft_ids else null,
+                        if (use_gpu_draft) last_st.d_mtp_draft_ids else last_st.d_argmax_out,
                         true,
                     );
                     if (!use_gpu_draft) {
-                        prefetched_draft0 = try ops.argmaxLastStage(self, 0);
+                        prefetched_draft0 = try ops.readArgmaxDev(last_st);
                     }
                 }
                 have_prefetched_draft0 = true;
@@ -548,13 +554,36 @@ pub fn generate(
             }
             ops.profMark(self, last_st, &self.prof_us_mtp_extend, &tp_cm);
 
+            // Overlap host token bookkeeping & callbacks with async GPU commit + mtp_extend!
+            try ctx.tokens.appendSlice(verify_toks[0..n_committed]);
+            var cb_aborted = false;
+            for (0..emit_n) |a| {
+                const t_id = verify_toks[1 + a];
+                try out_tokens.append(t_id);
+                stats.generated_tokens += 1;
+                if (on_token_fn) |cb| {
+                    if (!cb(on_token_ctx, t_id)) {
+                        cb_aborted = true;
+                        break;
+                    }
+                }
+            }
+            if (!cb_aborted and emit_bonus) {
+                try out_tokens.append(bonus_tok);
+                stats.generated_tokens += 1;
+                if (on_token_fn) |cb| {
+                    if (!cb(on_token_ctx, bonus_tok)) cb_aborted = true;
+                }
+            }
+
             cur_pos += n_committed;
             cur_tok = bonus_tok;
-            if (stopped) break;
+            if (stopped or cb_aborted) break;
         } else {
             self.prof_steps += 1;
             const tok_arr = [_]i32{cur_tok};
-            try trunk.forwardTrunk(self, ctx, &tok_arr, cur_pos, 1, self.use_mtp, pending_replay_n, 0, gdn_pend_phase);
+            const use_fused_m1 = is_greedy and !sampler.hasPenalties(sp);
+            try trunk.forwardTrunkFused(self, ctx, &tok_arr, cur_pos, 1, self.use_mtp, pending_replay_n, 0, gdn_pend_phase, use_fused_m1, -1);
             pending_replay_n = 0;
 
             if (self.use_mtp) {
@@ -562,13 +591,16 @@ pub fn generate(
                     try mtp.forwardMtp(self, &tok_arr, null, recurrent_slot.hNextnPtr(last_slot), cur_pos - 1, null, false, null, false, false, null, true);
                 }
                 have_prefetched_draft0 = false;
-                try cuda.d2d(last_st.cuda_ctx, @ptrCast(recurrent_slot.hNextnPtr(last_slot)), @ptrCast(last_st.d_h_nextn_batch), row_bytes);
+                try ops.saveHNextnAll(self, 0);
             }
 
             try ctx.tokens.append(cur_tok);
             cur_pos += 1;
 
-            const next_tok = try ops.sampleFromDevLogits(self, &smpl, sp, 0);
+            const next_tok = if (use_fused_m1 and self.last_trunk_fused)
+                try ops.readArgmaxDev(last_st)
+            else
+                try ops.sampleFromDevLogits(self, &smpl, sp, 0);
             try out_tokens.append(next_tok);
             stats.generated_tokens += 1;
             cur_tok = next_tok;
@@ -592,41 +624,7 @@ pub fn generate(
         stats.avg_mtp_draft = adaptive_mtp.avgDraftLen(&mtp_ctrl);
     }
 
-    if (self.prof_enabled and self.prof_steps > 0) {
-        const ns: f64 = @floatFromInt(self.prof_steps);
-        std.debug.print(
-            \\
-            \\=== DECODE PROFILE (avg ms / step over {d} steps, total {d:.2} ms/step) ===
-            \\  embed:      {d:6.2} ms
-            \\  ple_cpu:    {d:6.2} ms   ple_gpu:    {d:6.2} ms
-            \\  hc (40x2+1):{d:6.2} ms
-            \\  gdn_proj:   {d:6.2} ms   gdn_core:   {d:6.2} ms
-            \\  attn+qsa:   {d:6.2} ms
-            \\  moe_router: {d:6.2} ms   moe_fp8:    {d:6.2} ms   moe_shared: {d:6.2} ms
-            \\  p2p_copy:   {d:6.2} ms
-            \\  lm_head:    {d:6.2} ms
-            \\  mtp_draft:  {d:6.2} ms   mtp_extend: {d:6.2} ms   commit:     {d:6.2} ms
-            \\
-        , .{
-            self.prof_steps,
-            stats.decode_ms / ns,
-            usToMsPerStep(self.prof_us_embed, ns),
-            usToMsPerStep(self.prof_us_ple_cpu, ns),
-            usToMsPerStep(self.prof_us_ple_gpu, ns),
-            usToMsPerStep(self.prof_us_hc, ns),
-            usToMsPerStep(self.prof_us_gdn_proj, ns),
-            usToMsPerStep(self.prof_us_gdn_core, ns),
-            usToMsPerStep(self.prof_us_attn_core, ns),
-            usToMsPerStep(self.prof_us_moe_router, ns),
-            usToMsPerStep(self.prof_us_moe_fp8, ns),
-            usToMsPerStep(self.prof_us_moe_shared, ns),
-            usToMsPerStep(self.prof_us_p2p, ns),
-            usToMsPerStep(self.prof_us_lm_head, ns),
-            usToMsPerStep(self.prof_us_mtp_draft, ns),
-            usToMsPerStep(self.prof_us_mtp_extend, ns),
-            usToMsPerStep(self.prof_us_commit, ns),
-        });
-    }
+    profile_json.printAndExport(self, stats);
 
     return stats;
 }
